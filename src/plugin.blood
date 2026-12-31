@@ -428,7 +428,7 @@ pub fn plugin_files(p: Plugin, root: str, match_globs: [str]) -> Vec<str> needs 
         // Plain paths need no directory walk.
         let out: Vec<str> = []
         for g in p.use_globs {
-            if is_file(std.path.join(root, g.clone())) { out.push(g.clone()) }
+            if is_file(std.path.join(root, g)) { out.push(g.clone()) }
         }
         out.sort()
         return out
