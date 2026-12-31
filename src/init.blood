@@ -122,6 +122,7 @@ if [[ -o interactive && -z $_bloodline_loaded ]]; then
       zle -N bloodline-accept _bloodline_accept
       zle -N bloodline-accept-word _bloodline_accept_word
       bindkey '^[[C' bloodline-accept
+      bindkey '^[OC' bloodline-accept   # the right arrow in application mode
       bindkey '^F' bloodline-accept
       bindkey '^[[1;5C' bloodline-accept-word
       bindkey '^[[1;3C' bloodline-accept-word
