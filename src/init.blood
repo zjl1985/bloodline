@@ -46,7 +46,7 @@ if [[ -o interactive && -z $_bloodline_loaded ]]; then
     _bloodline_refresh() {
       typeset -g _bloodline_aliases="${(pj:\n:)${(k)aliases}}"
       typeset -g _bloodline_builtins="${(pj:\n:)${(k)builtins}}"
-      typeset -g _bloodline_functions="${(pj:\n:)${(k)functions:#_*}}"
+      typeset -g _bloodline_functions="${(pj:\n:)${(@k)functions:#_*}}"
     }
     _bloodline_refresh
     autoload -Uz add-zsh-hook
