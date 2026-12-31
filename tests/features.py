@@ -47,13 +47,30 @@ printf 'Options:\\n  -v, --verbose   Be loud\\n  -q, --quiet     Be quiet\\n'
 """,
 }
 
-with Session(binary, before="BLOODLINE_HOVER=0\nalias ls='eza --icons'") as s:
-    check(s.probe("ls", .4), buffer="ls", menu="", mouse=1)
+with Session(binary, before="BLOODLINE_HOVER=0\nalias ls='eza --icons'\nalias lscheck='true'\nalias blsolo5214='true'") as s:
+    d = wait_for(s, "ls", buffer="ls", menu="menu", mouse=1)
+    assert "lscheck" in d["choices"] and all(v.startswith("ls") for v in d["choices"].splitlines())
     assert b"\x1b[?1002h" in s.trace and b"\x1b[?1003h" not in s.trace
     check(s.probe("\x1b[<35;10;8M"), buffer="ls", tip="")
     wait_for(s, "\t", menu="menu")
     check(s.probe("\x1b", .1), buffer="ls", menu="")
-    check(s.probe("\x15echo", .4), buffer="echo", menu="")
+    check(s.probe("\x15blsolo5214", .4), buffer="blsolo5214", menu="")
+
+with Session(binary, before="short_prompt='> '; PROMPT='${short_prompt}'",
+             after="bloodline --set-delayed-startup-ms 0", files={"doc.md": "", "docs.txt": ""}) as s:
+    d = wait_for(s, "\x1b[7;3Rcat do", menu="menu", index=0)
+    assert d["message"].startswith("      "), d["message"]
+    assert len(d["message"].splitlines()) == 4, d["message"]
+    assert "╭" in d["message"] and "╯" in d["message"] and d["ghost"]
+    s.read()
+    s.send("\x1b[<35;16;10M")
+    frame = s.read(.12)
+    assert frame.count(b"\x1b[?2026h") == frame.count(b"\x1b[?2026l") == 1, frame
+    s.send("".join(f"\x1b[<35;{x};10M" for x in range(17, 24)))
+    assert not s.read(.12), "same-row motion repainted the menu"
+    check(s.probe(), index=2)
+    check(s.probe("\x1b[<35;16;9M"), index=1)
+    check(s.probe("\x1b[<0;16;10M"), buffer="cat " + d["choices"].splitlines()[1] + " ", menu="")
 
 with Session(binary, files=files, env={"LS_COLORS": "*.txt=01;35:di=34"}) as s:
     d = wait_for(s, "cat al", menu="menu", index=0)

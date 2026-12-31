@@ -185,7 +185,10 @@ const ZSH_RUNTIME: str = r##"
       fi
       if [[ -n $_bl_menu_mode ]]; then _bl_menu_paint; fi
       [[ -n $_bl_debug_text ]] && _bl_message="${_bl_sgr[key-sequence-style]-}$_bl_debug_text"
-      [[ -n $_bl_tooltip ]] && _bl_message="${_bl_sgr[tooltip]-}$_bl_tooltip"
+      if [[ -n $_bl_tooltip ]]; then
+        if [[ $_bl_menu_mode == menu ]]; then _bl_message+=$'\n'; else _bl_message=''; fi
+        _bl_message+="${_bl_sgr[tooltip]-}$_bl_tooltip"
+      fi
       (( _bl_popup )) && _bl_message="${_bl_sgr[right-click-menu]-} Copy   Cut   Paste   Select all   Undo   Redo   Tutorial "
       if [[ -n $_bl_message ]]; then _bl_message_rows "$_bl_message"
       elif [[ -n $_bl_last_message ]]; then zle -M ''; fi
@@ -193,12 +196,21 @@ const ZSH_RUNTIME: str = r##"
       return 0
     }
 
+    # A motion report is a ZLE widget even when the pointer stays over
+    # the same item. Do not reissue zle -M (erase + redraw) for that case.
+    typeset -g _bl_painted_state=''
     _bloodline_redraw() {
       (( _bl_active && ! _bl_redrawing )) || return 0
       emulate -L zsh
       setopt extendedglob
       local -F 6 started=$EPOCHREALTIME
-      local -i changed=0
+      local -i changed=0 motion=$_bl_passive
+      _bl_passive=0
+      local state="$COLUMNS:$LINES:$_bl_selected:$_bl_answer:$_bl_popup:$_bl_dir_index:$_bl_matrix:$_bl_debug_text:$_bl_menu_mode:$_bl_tooltip"
+      if (( motion && _bl_last_pos == CURSOR )) && [[ $_bl_last_line == "$BUFFER" && $_bl_painted_state == "$state" ]]; then
+        return 0
+      fi
+      _bl_painted_state=$state
       _bl_redrawing=1
       {
         if (( _bl_last_cols != COLUMNS || _bl_last_rows != LINES )); then _bl_resize; fi
@@ -231,6 +243,8 @@ const ZSH_RUNTIME: str = r##"
         if (( _bl_memos )); then
           region_highlight=("${preserved[@]}" "${(@)region_highlight/%/ memo=bloodline}")
         fi
+        # Keep the clear, preview and restored cursor in one terminal frame.
+        if (( motion )); then _bl_emit $'\e[?2026h'; fi
         _bl_paint_message
         if (( _bl_fill_active && changed )); then
           _bl_prompt_render
@@ -239,7 +253,10 @@ const ZSH_RUNTIME: str = r##"
         _bl_paint_preview
         _bl_schedule
         _bl_measure redraw "$started"
-      } always { _bl_redrawing=0 }
+      } always {
+        if (( motion )); then _bl_emit $'\e[?2026l'; fi
+        _bl_redrawing=0
+      }
       return 0
     }
 

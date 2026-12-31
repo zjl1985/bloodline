@@ -47,6 +47,10 @@ bloodline editor --show-inline-history true --show-inline-history-metadata true
 - `all` enables fuzzy matches everywhere. `folder-prefixes` restricts folders
   to prefixes. `none` uses case-insensitive prefixes. `alphabetical` and `mtime`
   break ties between equal match scores.
+- For command names, prefix matches take priority. Fuzzy search runs only
+  when there are no prefix matches. An exact match with no alternatives
+  hides the automatic popup. A typed prefix such as `ls` can still match
+  `lsof`. The automatic list uses one column anchored at the current word.
 - An automatic list starts without a selected row. Tab promotes a candidate.
   With exactly one result already displayed, Tab accepts it. Escape restores
   the exact query. Enter on a selected preview edits the line without running it.

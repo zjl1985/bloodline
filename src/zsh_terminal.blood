@@ -3,7 +3,7 @@ namespace bloodline
 const ZSH_TERMINAL: str = r##"
     typeset -gi _bl_mouse=0 _bl_mouse_paused=0 _bl_terminal=0 _bl_focus=1 _bl_kitty=0
     typeset -gi _bl_origin_row=0 _bl_pending_row=0 _bl_popup=0 _bl_drag=-1
-    typeset -gi _bl_clicks=0 _bl_click_pos=-1 _bl_origin_offset=0 _bl_clock=0
+    typeset -gi _bl_clicks=0 _bl_click_pos=-1 _bl_origin_offset=0 _bl_input_width=-1 _bl_clock=0
     typeset -gF 6 _bl_click_time=0
     typeset -g _bl_shape='' _bl_tooltip=''
     _bl_emit() {
@@ -112,6 +112,12 @@ const ZSH_TERMINAL: str = r##"
         local -a reply
         _bl_cells "$CURSOR"
         _bl_origin_offset=$(( reply[2] - 1 ))
+        # Capture the typed width at request time. The user may type
+        # more characters before the terminal sends its position report.
+        _bl_input_width=-1
+        if ! _bloodline_on BLOODLINE_PROMPT && (( ! _bl_origin_offset )); then
+          _bl_input_width=$(( reply[1] - 1 - _bl_prompt_cols % COLUMNS ))
+        fi
         _bl_pending_row=1
         _bl_emit $'\e[6n'
       fi
@@ -126,6 +132,11 @@ const ZSH_TERMINAL: str = r##"
         col+=$ch
       done
       if [[ $ch == R && $row == <1-> && $col == <1-> ]]; then
+        # External prompts such as Starship expand at display time.
+        # Measure the actual last prompt line without evaluating it again.
+        if (( _bl_pending_row && _bl_input_width >= 0 && col > _bl_input_width && col <= COLUMNS )); then
+          _bl_prompt_cols=$(( col - 1 - _bl_input_width ))
+        fi
         _bl_origin_row=$(( row - _bl_origin_offset ))
         (( _bl_origin_row < 1 )) && _bl_origin_row=1
         _bl_pending_row=0
@@ -250,7 +261,9 @@ const ZSH_TERMINAL: str = r##"
       REGION_ACTIVE=$(( hi != lo ))
       return 0
     }
+    typeset -gi _bl_passive=0
     _bl_mouse_event() {
+      _bl_passive=0
       emulate -L zsh
       setopt extendedglob
       local report='' ch
@@ -271,6 +284,7 @@ const ZSH_TERMINAL: str = r##"
       if [[ $ch == M ]] && (( !move && !wheel )); then down=1; fi
       [[ $_bl_cfg[mouse-debug] == true ]] && _bl_debug_text="mouse $b @ $x,$y $ch · line $_bl_origin_row"
       (( x <= COLUMNS && y <= LINES )) || return 0
+      if (( move && button == 3 && !wheel )); then _bl_passive=1; fi
       _bl_activity
       _bl_cells "$#BUFFER"
       last=$reply[2]
@@ -328,8 +342,14 @@ const ZSH_TERMINAL: str = r##"
       fi
       if (( down && button == 2 )); then _bl_popup=1; return 0; fi
       if (( row > last )) && [[ $_bl_menu_mode == menu ]]; then
+        if (( _bl_box_border )); then
+          (( x > _bl_box_left && x <= _bl_box_left+_bl_cell_width+2 && row > last+1 )) || { _bl_pointer default; return 0; }
+          (( row--, x-=_bl_box_left+1 ))
+          (( x < 1 )) && x=1
+          (( x > _bl_cell_width )) && x=$_bl_cell_width
+        fi
         if (( row == last+_bl_menu_rows+1 && down && button == 0 )); then
-          index=$(( (x-1)*$#_bl_values/COLUMNS + 1 ))
+          index=$(( (x-1)*$#_bl_values/(_bl_box_border ? _bl_cell_width : COLUMNS) + 1 ))
           _bl_menu_step "$(( index-_bl_selected ))"
           return 0
         fi
@@ -337,7 +357,7 @@ const ZSH_TERMINAL: str = r##"
         if (( row <= last + _bl_menu_rows && index <= $#_bl_values )); then
           _bl_pointer pointer
           if (( down && button == 0 )); then _bl_selected=$index; _bl_menu_accept
-          elif (( move && index != _bl_selected )); then _bl_unpreview; _bl_selected=$index; _bl_preview_choice; fi
+          elif (( move && index != _bl_selected )); then _bl_menu_step "$(( index - _bl_selected ))"; fi
         fi
         return 0
       fi
@@ -354,7 +374,8 @@ const ZSH_TERMINAL: str = r##"
       if (( move && button == 0 && _bl_drag >= 0 )) && [[ $_bl_cfg[select-with-mouse] == true ]]; then
         CURSOR=$pos MARK=$_bl_drag REGION_ACTIVE=$(( pos != _bl_drag ))
       elif (( move )); then
-        _bl_tip_at "$pos"
+        # A tooltip must not displace the menu under the pointer.
+        if (( row <= last )); then _bl_tip_at "$pos"; fi
       elif [[ $ch == m ]]; then _bl_drag=-1
       elif (( down && button == 0 )); then
         if [[ -n $POSTDISPLAY && $pos == $#BUFFER && $x -ge $reply[1] ]]; then _bl_accept inlineSuggestionAccept

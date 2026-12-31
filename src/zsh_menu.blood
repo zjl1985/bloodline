@@ -188,6 +188,11 @@ const ZSH_MENU: str = r##"
       if [[ -z $prog && $q != */* && $q != .* && $q != '~'* ]]; then
         [[ -n $q ]] || return 0
         names=(${(k)aliases} ${(k)builtins} ${${(k)functions}:#_*} ${(k)commands})
+        # Match Flyline's FirstWord -> FuzzyFirstWord order. Keep the
+        # user's text literal even when it contains pattern characters.
+        local -a prefixes
+        prefixes=("${(@M)names:#${(b)q}*}")
+        (( $#prefixes )) && names=("${prefixes[@]}")
         print -rl -- "${names[@]}" | command "$_bloodline_bin" complete rank "${args[@]}"
         return
       fi
@@ -214,7 +219,7 @@ const ZSH_MENU: str = r##"
         print -rl -- add branch checkout cherry-pick clone commit diff fetch init log merge pull push rebase remote reset restore show stash status switch tag |
           command "$_bloodline_bin" complete rank "${args[@]}"
       fi
-      if [[ $q != -* && ( -n $q || -z $data ) ]]; then
+      if [[ $q != -* && ( -n $q || ( $_bl_menu_trigger == 1 && -z $data ) ) ]]; then
         [[ $prog == (cd|pushd|rmdir) ]] && flags+=(--directories)
         [[ -z $prog ]] && flags+=(--executables)
         [[ $_bl_dotglob == on ]] && flags+=(--dotglob)
@@ -342,6 +347,10 @@ const ZSH_MENU: str = r##"
         (( $#_bl_values >= 256 )) && break
       done
       _bl_auto_tail=''
+      if (( ! _bl_menu_trigger && $#_bl_values == 1 )) && [[ $_bl_values[1] == "$_bl_query" ]]; then
+        _bl_menu_close
+        return 0
+      fi
       if (( $#_bl_values == 0 )); then
         _bl_menu_mode=''
         if (( _bl_menu_trigger )); then
@@ -396,11 +405,6 @@ const ZSH_MENU: str = r##"
       _bl_context
       [[ -n $_bl_query || -n $_bl_command_name ]] || return 0
       [[ -n $_bl_command_name || $#_bl_query -ge 2 ]] || return 0
-      # A complete command is ready to run. Leave alternatives to explicit Tab.
-      if [[ -z $_bl_command_name && -z $_bl_param ]] &&
-         (( ${+aliases[$_bl_query]} || ${+builtins[$_bl_query]} || ${+functions[$_bl_query]} || ${+commands[$_bl_query]} )); then
-        return 0
-      fi
       _bl_menu_trigger=0
       _bl_begin_menu
     }
@@ -487,6 +491,7 @@ const ZSH_MENU: str = r##"
       _bl_begin_menu
     }
 
+    typeset -gi _bl_box_left=0 _bl_box_border=0
     _bl_menu_paint() {
       emulate -L zsh
       setopt extendedglob
@@ -512,7 +517,24 @@ const ZSH_MENU: str = r##"
       width=$(( COLUMNS - 2 ))
       (( width > 8 )) || return 0
       _bl_cols=1
-      if (( $#_bl_values > rows )); then
+      _bl_box_left=0 _bl_box_border=0
+      if (( ! _bl_menu_trigger && width >= 16 && LINES >= 7 )); then
+        # Anchor to the typed word, never to the length of a hovered preview.
+        local -a reply
+        _bl_cells "$#_bl_before"
+        _bl_box_left=$(( reply[1]-1 ))
+        _bl_box_border=1
+        (( rows > LINES-6 )) && rows=$(( LINES-6 ))
+        local -i wanted=16
+        for name in "${_bl_values[@]}"; do
+          _bl_width "$name"
+          (( REPLY+4 > wanted )) && wanted=$(( REPLY+4 ))
+        done
+        if [[ -n ${(j::)_bl_desc} ]] && (( wanted < 56 )); then wanted=56; fi
+        (( width > wanted )) && width=$wanted
+        (( _bl_box_left + width + 2 >= COLUMNS )) && _bl_box_left=$(( COLUMNS-width-3 ))
+        (( _bl_box_left < 0 )) && _bl_box_left=0
+      elif (( $#_bl_values > rows )); then
         for name in "${_bl_values[@]}"; do (( $#name > maxlen )) && maxlen=$#name; done
         if (( maxlen < 30 && width > (maxlen+8)*2 )); then
           _bl_cols=$(( width / (maxlen+16) ))
@@ -572,7 +594,17 @@ const ZSH_MENU: str = r##"
         fi
         text+="$line${(l:cell-size-2:: :):-}"
       done
-      if (( $#_bl_values > cells )); then
+      if (( _bl_box_border )); then
+        local indent=${(l:_bl_box_left:: :):-} rule=${(l:cell::─:):-}
+        local edge="$dim│$reset" footer=$rule
+        if (( $#_bl_values > cells )); then
+          footer=" $_bl_top–$end / $#_bl_values "
+          footer="${footer[1,cell]}$rule"
+          footer=$footer[1,cell]
+        fi
+        local separator="$edge"$'\n'"$indent$edge"
+        text="${indent}${dim}╭${rule}╮$reset"$'\n'"$indent$edge${text//$'\n'/$separator}$edge"$'\n'"${indent}${dim}╰${footer}╯$reset"
+      elif (( $#_bl_values > cells )); then
         text+=$'\n'"${_bl_sgr[scrollbar]:-$dim}$_bl_top–$end / $#_bl_values$reset"
       fi
       _bl_message=$text
