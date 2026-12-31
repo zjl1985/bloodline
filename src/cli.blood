@@ -252,7 +252,7 @@ fn cmd_highlight(a: Args) -> u8 needs { std.sys.Host } {
     let aliases = name_list(a.value("aliases") ?? std.sys.Env.var("BLOODLINE_ALIASES") ?? "")
     let known = name_list(a.value("builtins") ?? "")
     for f in name_list(a.value("functions") ?? "") {
-        known.push(f)
+        known.push(f.clone())
     }
     let spans = resolve_paths(line, lex(line, aliases), { p => path_exists(p) })
     let spans = resolve_commands(line, spans, known, { n => in_path(n) })
