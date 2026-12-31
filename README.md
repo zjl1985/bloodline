@@ -17,7 +17,7 @@ bloodline runs out of process: zsh widgets call the binary for the heavy lifting
 
 | Feature | What you get |
 | --- | --- |
-| Syntax highlighting | commands, builtins, aliases, reserved words, precommands, options, strings, expansions, globs, history expansion, redirections, comments, existing paths and unknown tokens; recomputed only when the buffer changes |
+| Syntax highlighting | commands, builtins, aliases, reserved words, precommands, options, strings, expansions, globs, history expansion, redirections, comments and existing paths; a command word that is none of builtin, alias, function or PATH executable is marked as unknown; recomputed only when the buffer changes |
 | Suggestions | the most recent history entry that starts with what you typed, shown after the cursor |
 | Fuzzy history | `^R` opens a full-screen picker over the shell history with fzf-style query syntax |
 | Prompt | directory (with `~` and shortening), git branch and status counts, exit status, command duration and a clock |
@@ -66,7 +66,7 @@ zsh-syntax-highlighting, zsh-autosuggestions or another prompt alongside it.
 
 | Variable | Meaning |
 | --- | --- |
-| `BLOODLINE_HL_<KIND>` | colour of one token kind, e.g. `BLOODLINE_HL_COMMAND=fg=green,bold`. Kinds: `COMMAND BUILTIN ALIAS RESERVED PRECOMMAND ASSIGN OPTION LONG_OPTION QUOTED SUBST GLOB HISTORY PATH REDIR COMMENT UNKNOWN` |
+| `BLOODLINE_HL_<KIND>` | colour of one token kind, e.g. `BLOODLINE_HL_COMMAND=fg=green,bold`. Kinds: `COMMAND BUILTIN ALIAS RESERVED PRECOMMAND ASSIGN OPTION LONG_OPTION QUOTED SUBST GLOB HISTORY PATH REDIR COMMENT UNKNOWN`. Set `BLOODLINE_HL_UNKNOWN` to an empty value to stop marking unknown commands |
 | `BLOODLINE_PROMPT_SYMBOL` | prompt symbol (default `❯`) |
 | `BLOODLINE_PROMPT_DEPTH` | path components the prompt keeps (default `4`) |
 | `BLOODLINE_PROMPT_GIT` | set to `0` to leave git state out of the prompt |
@@ -150,7 +150,9 @@ Every command takes `--help`.
   falls back to a status without untracked files.
 - **The highlighter** is a lexer for the command line, not a full zsh parser. It knows
   quotes, expansions, globs, history expansion, redirections, assignments, reserved
-  words, precommands, builtins and aliases (passed in from the shell).
+  words, precommands, builtins and aliases (passed in from the shell). To tell a typo from
+  a command it also gets the shell's builtin and function names and looks the rest up
+  on `PATH`.
 
 ## Limitations
 

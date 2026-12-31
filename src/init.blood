@@ -42,6 +42,16 @@ if [[ -o interactive && -z $_bloodline_loaded ]]; then
 
     _bloodline_on() { [[ ${(P)1} != 0 ]] }
 
+    # The names a command word is checked against, refreshed before every prompt.
+    _bloodline_refresh() {
+      typeset -g _bloodline_aliases="${(pj:\n:)${(k)aliases}}"
+      typeset -g _bloodline_builtins="${(pj:\n:)${(k)builtins}}"
+      typeset -g _bloodline_functions="${(pj:\n:)${(k)functions:#_*}}"
+    }
+    _bloodline_refresh
+    autoload -Uz add-zsh-hook
+    add-zsh-hook precmd _bloodline_refresh
+
     # The last $1 history entries, newest first, each NUL-terminated.
     _bloodline_recent() {
       local -i i n=$1
@@ -67,7 +77,7 @@ if [[ -o interactive && -z $_bloodline_loaded ]]; then
         if [[ -n $BUFFER ]]; then
           if _bloodline_on BLOODLINE_HIGHLIGHT; then
             local specs
-            specs=$(command "$_bloodline_bin" highlight --aliases "${(j.:.)${(k)aliases}}" -- "$BUFFER" 2>/dev/null)
+            specs=$(command "$_bloodline_bin" highlight --aliases "$_bloodline_aliases" --builtins "$_bloodline_builtins" --functions "$_bloodline_functions" -- "$BUFFER" 2>/dev/null)
             [[ -n $specs ]] && region_highlight=("${(@f)specs}")
           fi
           if _bloodline_on BLOODLINE_SUGGEST; then

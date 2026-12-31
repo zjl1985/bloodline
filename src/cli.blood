@@ -31,7 +31,7 @@ fn index_of(s: str, c: u8) -> u64 {
 /// Long options that take the next argument as their value when no `=value` is given.
 fn takes_value(name: str) -> bool {
     match name {
-        "histfile" | "query" | "limit" | "rows" | "out-fd" | "profile" | "config-file" | "data-dir" | "status" | "duration-ms" | "cwd" | "aliases" | "entries" => true,
+        "histfile" | "query" | "limit" | "rows" | "out-fd" | "profile" | "config-file" | "data-dir" | "status" | "duration-ms" | "cwd" | "aliases" | "builtins" | "functions" | "entries" => true,
         "github" | "gist" | "git" | "local" | "inline" | "proto" | "rev" | "tag" | "branch" | "dir" | "use" | "apply" | "profiles" => true,
         _ => false,
     }
@@ -119,13 +119,22 @@ commands:
 Add --help to a command for its options.
 "#
 
-const HELP_HIGHLIGHT: str = r#"usage: bloodline highlight [--] [text]
+const HELP_HIGHLIGHT: str = r#"usage: bloodline highlight [--aliases LIST] [--builtins LIST] [--functions LIST] [--] [text]
 
 Prints zsh region_highlight entries ("START END ATTRS", character offsets, end
 exclusive) for a command line. Without text the line is read from standard input.
 
+A command word that is none of the names passed in, is not an executable on PATH and
+has no slash in it is marked as UNKNOWN. Without the lists every command word counts
+as known.
+
+options:
+  --aliases LIST     alias names, newline-separated
+  --builtins LIST    builtin names, newline-separated
+  --functions LIST   function names, newline-separated
+
 environment:
-  BLOODLINE_ALIASES      colon-separated alias names, highlighted as aliases
+  BLOODLINE_ALIASES      alias names, colon-separated
   BLOODLINE_HL_<KIND>    override a colour, e.g. BLOODLINE_HL_COMMAND=fg=green,bold
                          (COMMAND BUILTIN ALIAS RESERVED PRECOMMAND ASSIGN OPTION
                          LONG_OPTION QUOTED SUBST GLOB HISTORY PATH REDIR COMMENT
@@ -204,15 +213,49 @@ fn history_path(a: Args) -> str needs { std.sys.Env } {
     std.path.join(std.sys.Env.var("HOME") ?? "", ".zsh_history")
 }
 
+/// The names in a newline- or colon-separated list, without the empty ones.
+fn name_list(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in s.split("\n") {
+        for name in line.split(":") {
+            if !name.is_empty() { out.push(name.clone()) }
+        }
+    }
+    out
+}
+
+fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == .File && (st.mode & 0x49u16) != 0u16
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Whether `name` is an executable file in one of the `PATH` directories.
+fn in_path(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if name.is_empty() || name.contains("/") { return false }
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        let full = if dir.is_empty() { name.clone() } else { std.path.join(dir, name.clone()) }
+        if is_executable(full) { return true }
+    }
+    false
+}
+
 fn cmd_highlight(a: Args) -> u8 needs { std.sys.Host } {
     if a.has("help") {
         print(HELP_HIGHLIGHT)
         return 0
     }
     let line = if a.rest.is_empty() { strip_eol(std.text.from_utf8_lossy(read_stdin().view_of())) } else { a.text() }
-    let alias_list = a.value("aliases") ?? std.sys.Env.var("BLOODLINE_ALIASES") ?? ""
-    let aliases: Vec<str> = if alias_list.is_empty() { [] } else { alias_list.split(":") }
+    let aliases = name_list(a.value("aliases") ?? std.sys.Env.var("BLOODLINE_ALIASES") ?? "")
+    let known = name_list(a.value("builtins") ?? "")
+    for f in name_list(a.value("functions") ?? "") {
+        known.push(f)
+    }
     let spans = resolve_paths(line, lex(line, aliases), { p => path_exists(p) })
+    let spans = resolve_commands(line, spans, known, { n => in_path(n) })
     print(render(line, spans, Theme.from_env()))
     0
 }

@@ -78,6 +78,22 @@ test "character offsets" {
     assert hl("é && cmd") == "0 1 fg=green\n5 8 fg=green\n"
 }
 
+test "unknown commands" {
+    let red = Theme { unknown: "R", command: "C" }
+    let miss = { _ => false }
+    assert render("cleare", resolve_commands("cleare", lex("cleare", []), [], miss), red) == "0 6 R\n"
+    assert render("clear", resolve_commands("clear", lex("clear", []), [], { n => n == "clear" }), red) == "0 6 C\n"
+    assert render("clear", resolve_commands("clear", lex("clear", []), ["clear"], miss), red) == "0 6 C\n"
+    // a word built at run time, and an argument, are never marked
+    assert render("$cmd", resolve_commands("$cmd", lex("$cmd", []), [], miss), red) == "0 4 C\n"
+    assert render("git cleare", resolve_commands("git cleare", lex("git cleare", []), [], { n => n == "git" }), red) == "0 3 C\n"
+    // `=cmd` looks the command up without the equals sign
+    assert render("=ls", resolve_commands("=ls", lex("=ls", []), [], { n => n == "ls" }), red) == "0 3 C\n"
+    assert render("=ls", resolve_commands("=ls", lex("=ls", []), [], miss), red) == "0 3 R\n"
+    // builtins and aliases are not command words
+    assert render("cd", resolve_commands("cd", lex("cd", []), [], miss), red) == "0 2 fg=green\n"
+}
+
 test "aliases, paths and unknown path commands" {
     let theme = Theme { alias: "A", command: "C", builtin: "B", path: "P", unknown: "U" }
     assert render("ll", lex("ll", ["ll"]), theme) == "0 2 A\n"

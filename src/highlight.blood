@@ -717,3 +717,25 @@ pub fn resolve_paths(line: str, spans: Vec<Span>, exists: |str| -> bool) -> Vec<
     }
     out
 }
+
+/// Settles the spans of command words: a word that names no known command and is not an
+/// executable on `PATH` becomes `Unknown`. `known` holds the shell's builtin and function
+/// names; `exists` answers whether a name is an executable on `PATH`. A word built at run
+/// time (`$cmd`, backticks) cannot be checked and stays a command.
+@inline
+pub fn resolve_commands(line: str, spans: Vec<Span>, known: [str], exists: |str| -> bool) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for s in spans {
+        if s.kind == .Command {
+            let w = line[s.start..s.end]
+            let dynamic = w.contains("$") || w.contains("`")
+            let name = if w.starts_with("=") { w[1..] } else { w }
+            if !dynamic && !known.contains(name) && !exists(name.clone()) {
+                out.push(Span { start: s.start, end: s.end, kind: .Unknown })
+                continue
+            }
+        }
+        out.push(s)
+    }
+    out
+}
