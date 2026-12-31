@@ -76,6 +76,20 @@ fn entry_text(b: [u8], from: u64, to: u64) -> str {
     }
 }
 
+/// Bound the number of allocated strings for dense files of very short commands.
+fn picker_history(raw: [u8]) -> Vec<str> {
+    let i = raw.len()
+    let lines: u64 = 0
+    while i > 0 {
+        i -= 1
+        if raw[i] == B_NL && (i == 0 || raw[i - 1] != B_BACKSLASH) && i + 1 < raw.len() {
+            lines += 1
+            if lines == 8192 { return parse(raw[i + 1..]) }
+        }
+    }
+    parse(raw)
+}
+
 /// Splits history text into entries, oldest first. Both zsh formats are understood: the
 /// extended one (`: <time>:<elapsed>;<command>` per entry) and the plain one (one entry
 /// per line). A backslash before a newline continues the entry, the way zsh writes it.
@@ -110,7 +124,7 @@ pub fn parse_nul(raw: [u8]) -> Vec<str> {
     let n = raw.len()
     let out: Vec<str> = []
     loop (i: u64 = 0) {
-        if i >= n { break out }
+        if i >= n || out.len() >= 8192 { break out }
         let j = i
         while j < n && raw[j] != B_NUL { j += 1 }
         if j > i { out.push(std.text.from_utf8_lossy(raw[i..j])) }

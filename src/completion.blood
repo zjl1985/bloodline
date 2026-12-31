@@ -1,0 +1,59 @@
+namespace bloodline
+
+/// Only reuse complete, literal words. Never expand shell expressions or copy
+/// the value of an assignment into a different command line.
+fn literal_word(word: str) -> bool {
+    if word.is_empty() || word.len() > 128 { return false }
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if !is_name(c) && c != 45u8 && c != 46u8 && c != 47u8 && c < 128u8 { return false }
+    }
+    true
+}
+
+struct Candidate {
+    pub command: str,
+    pub word: str,
+}
+
+fn learn_words(entry: str, mut words: Vec<Candidate>) {
+    if words.len() >= 512 || entry.len() > 1024 { return }
+    let parts = entry.split(" ")
+    if parts.len() < 2 || !literal_word(parts[0]) { return }
+    for i in 1..parts.len() {
+        let word = parts[i]
+        if word.is_empty() { continue }
+        if !literal_word(word) || words.len() >= 512 { break }
+        words.push(Candidate { command: parts[0].clone(), word: word.clone() })
+    }
+}
+
+/// Complete just the current token after a whole-line history miss.
+fn word_suffix(line: str, words: [Candidate], aliases: [str], known: [str]) -> str {
+    if line.len() < 2 || line.len() > 1024 || line.ends_with(" ") { return "" }
+    let parts = line.split(" ")
+    if parts.len() == 1 {
+        if !literal_word(line) { return "" }
+        let best = ""
+        for name in aliases {
+            if name == line { return "" }
+            if name.starts_with(line) && literal_word(name) && (best.is_empty() || name.len() < best.len()) { best = name.clone() }
+        }
+        for name in known {
+            if name == line { return "" }
+            if name.starts_with(line) && literal_word(name) && (best.is_empty() || name.len() < best.len()) { best = name.clone() }
+        }
+        return if best.is_empty() { "" } else { best[line.len()..].clone() }
+    }
+    for part in parts {
+        if !part.is_empty() && !literal_word(part) { return "" }
+    }
+    let prefix = parts[parts.len() - 1]
+    if prefix.len() < 2 { return "" }
+    for candidate in words {
+        if candidate.command == parts[0] && candidate.word.starts_with(prefix) {
+            return candidate.word[prefix.len()..].clone()
+        }
+    }
+    ""
+}

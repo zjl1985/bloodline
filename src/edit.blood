@@ -1,0 +1,62 @@
+namespace bloodline
+
+/// A longer prefix keeps the newest hit if that entry still matches.
+/// An exact match needs a fresh search for a longer, older entry.
+fn next_suffix(line: str, previous: str, best: str, recent: Vec<str>, raw: [u8]) -> str {
+    if !previous.is_empty() && line.starts_with(previous) {
+        if best.is_empty() { return "" }
+        if best.len() > line.len() && best.starts_with(line) { return best[line.len()..].clone() }
+    }
+    suggest(line, recent, raw)
+}
+
+/// Private ZLE protocol. NUL separates records so quotes and newlines stay literal.
+/// History records precede the first buffer. An empty record ends this edit.
+fn edit_loop(a: Args) needs { std.sys.Host } fails { std.sys.IoError } {
+    let aliases = name_list(a.value("aliases") ?? "")
+    let known = name_list(a.value("builtins") ?? "")
+    let theme = Theme.from_env()
+    let words: Vec<Candidate> = []
+    let recent: Vec<str> = []
+    let raw: Vec<u8> = []
+    if a.has("suggest") {
+        raw = try { history_tail(history_path(a), HISTORY_CAP)? } catch { std.sys.IoError { .. } => Vec.new<u8>() }
+    }
+    let chunk = std.bytes.Bytes.new()
+    let record = std.bytes.Bytes.new()
+    let history_bytes: u64 = 0
+    let previous = ""
+    let best = ""
+    while std.sys.Stdio.read_in(mut chunk)? > 0 {
+        for b in chunk.view_of() {
+            if b != 0u8 {
+                if record.len() >= 16385 { return }
+                record.push_byte(b)
+            } else {
+                if record.is_empty() { return }
+                let msg = std.text.from_utf8_lossy(record.view_of())
+                record.clear()
+                if msg.starts_with("H") && previous.is_empty() && a.has("suggest") {
+                    history_bytes += msg.len()
+                    if history_bytes <= 131072 && recent.len() < 1024 {
+                        if a.has("complete") { learn_words(msg[1..].clone(), mut words) }
+                        recent.push(msg[1..].clone())
+                    }
+                } else if msg.starts_with("B") {
+                    let line = msg[1..].clone()
+                    let tail = ""
+                    if a.has("suggest") && !line.is_empty() {
+                        tail = next_suffix(line, previous, best, recent, raw)
+                        previous = line.clone()
+                        best = if tail.is_empty() { "" } else { "$line$tail" }
+                    }
+                    if tail.is_empty() && a.has("complete") { tail = word_suffix(line, words, aliases, known) }
+                    let specs = if a.has("highlight") { highlight_line(line, aliases, mut known, theme) } else { "" }
+                    if tail.len() > 4096 || tail.contains("\0") || tail.contains("\n") { tail = "" }
+                    std.sys.Stdio.write_out("$tail\n$specs\0")?
+                }
+            }
+        }
+        chunk.clear()
+    }
+}

@@ -1,0 +1,59 @@
+namespace bloodline
+
+test "editing reuses hits and misses but rechecks replacements and exact matches" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("Hgit\0Hgit status\0Bg\0Bgi\0Bgit\0Bzzz\0Bzzzz\0Bgi\0\0Bignored\0")
+            edit_loop(parse_args(["--suggest", "--histfile", "/dev/null"]))?
+            assert std.sys.Stdio.Capture.stdout_text()? == "it\n\0t\n\0 status\n\0\n\0\n\0t\n\0"
+        }
+    }
+}
+
+test "editing preserves unicode, tabs and multiline buffers" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("H你好\t世界\0B你好\0Ba\nb\0")
+            edit_loop(parse_args(["--suggest", "--histfile", "/dev/null"]))?
+            assert std.sys.Stdio.Capture.stdout_text()? == "\t世界\n\0\n\0"
+        }
+    }
+}
+
+test "history truncation skips partial continued entries" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/history", "first\\\nfragment\nlast\n")?
+        assert parse(history_tail("/history", 18)?) == ["last"]
+        assert parse(history_tail("/history", 32)?) == ["first\nfragment", "last"]
+    }
+}
+
+test "command names complete without replacing exact matches" {
+    assert word_suffix("ec", [], ["echoalias"], ["echo"]) == "ho"
+    assert word_suffix("ec", [], ["ec"], ["echo"]) == ""
+    assert word_suffix("pr", [], [], ["print"]) == "int"
+}
+
+test "argument suggestions are literal and scoped to a command" {
+    let words: Vec<Candidate> = []
+    learn_words("git diff --stat", mut words)
+    learn_words("git diff --name-only", mut words)
+    learn_words("git log --format=secret", mut words)
+    learn_words("git log ; other --option", mut words)
+    assert word_suffix("git show --st", words, [], []) == "at"
+    assert word_suffix("git diff --na", words, [], []) == "me-only"
+    assert word_suffix("git show --fo", words, [], []) == ""
+    assert word_suffix("git show --op", words, [], []) == ""
+    assert word_suffix("git show '--st", words, [], []) == ""
+    assert word_suffix("other show --st", words, [], []) == ""
+}
+
+test "whole line history wins before word fallback and a miss can still complete" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("Hgit diff --stat\0Hgit show --stack more\0Bgit show --st\0Bgit log --st\0Bgit log --sta\0")
+            edit_loop(parse_args(["--suggest", "--complete", "--histfile", "/dev/null"]))?
+            assert std.sys.Stdio.Capture.stdout_text()? == "ack more\n\0at\n\0t\n\0"
+        }
+    }
+}

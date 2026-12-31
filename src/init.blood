@@ -13,6 +13,10 @@ pub const ZSH_INIT: str = r#"# bloodline - zsh integration.
 #     BLOODLINE_HIGHLIGHT   syntax highlighting while typing
 #     BLOODLINE_SUGGEST     history suggestions after the cursor
 #     BLOODLINE_HISTORY     fuzzy history search on ^R
+#     BLOODLINE_COMPLETE    token suggestions and Alt+/ completion
+#     BLOODLINE_PAIRS       paired quotes and brackets
+#     BLOODLINE_SELECTION   Shift+arrow selection
+#     BLOODLINE_MOVEMENT    Alt+arrow path navigation
 #     BLOODLINE_PROMPT      the prompt
 #
 # BLOODLINE_BIN names the binary (default: bloodline).
@@ -54,38 +58,132 @@ if [[ -o interactive && -z $_bloodline_loaded ]]; then
 
     # The last $1 history entries, newest first, each NUL-terminated.
     _bloodline_recent() {
-      local -i i n=$1
+      emulate -L zsh
+      unsetopt multibyte
+      local -i i n=$1 bytes=0
       for (( i = HISTCMD - 1; i >= 1 && i >= HISTCMD - n; i-- )); do
+        (( bytes += ${#history[$i]} + 1, bytes <= 524288 )) || break
         print -rN -- "${history[$i]}"
       done
+    }
+
+    zmodload -F zsh/stat b:zstat 2>/dev/null
+    zmodload -F zsh/system b:sysread 2>/dev/null
+    typeset -g _bloodline_pipe=''
+    typeset -gi _bloodline_editing=0
+    _bloodline_start() {
+      emulate -L zsh
+      unsetopt monitor multibyte
+      (( $+builtins[zstat] )) || return 0
+      local -a args entries pipe_id
+      _bloodline_editing=0
+      # A disowned coprocess can leave its descriptors open after EOF.
+      # Only replace our own pipe, never a user's active coprocess.
+      if { zstat -A pipe_id -f 0 +inode <&p } 2>/dev/null; then
+        [[ $pipe_id[1] == "$_bloodline_pipe" ]] || return 0
+      fi
+      local -i i bytes=0
+      local entry job
+      _bloodline_on BLOODLINE_HIGHLIGHT && args+=(--highlight)
+      if _bloodline_on BLOODLINE_SUGGEST; then
+        args+=(--suggest --histfile "$HISTFILE")
+        _bloodline_on BLOODLINE_COMPLETE && args+=(--complete)
+        for (( i = HISTCMD - 1; i >= 1 && i >= HISTCMD - _bloodline_suggest_tail; i-- )); do
+          (( $#entries < 1024 )) || break
+          entry=$history[$i]
+          (( $#entry <= 16384 )) || continue
+          (( bytes += $#entry + 1, bytes <= 131072 )) || break
+          entries+=("H${entry//$'\0'/}")
+        done
+      fi
+      (( $#args )) || return 0
+      args+=(--aliases "$_bloodline_aliases" --builtins "$_bloodline_builtins"$'\n'"$_bloodline_functions")
+      {
+        coproc command "$_bloodline_bin" edit "${args[@]}"
+        job=${(k)jobstates[(r)*:$!=*]}
+        [[ -n $job ]] && disown "%$job"
+        zstat -A pipe_id -f 0 +inode <&p || return 0
+      } 2>/dev/null
+      _bloodline_pipe=$pipe_id[1]
+      _bloodline_editing=1
+      if (( $#entries )); then
+        print -rNp -- "${entries[@]}" 2>/dev/null || _bloodline_editing=0
+      fi
+    }
+
+    _bloodline_owns_pipe() {
+      local -a pipe_id
+      { zstat -A pipe_id -f 0 +inode <&p } 2>/dev/null && [[ $pipe_id[1] == "$_bloodline_pipe" ]]
+    }
+
+    _bloodline_finish() {
+      if (( _bloodline_editing )); then
+        _bloodline_owns_pipe && print -rNp -- '' 2>/dev/null
+        _bloodline_editing=0
+      fi
+      return 0
+    }
+    autoload -Uz add-zle-hook-widget
+    add-zle-hook-widget line-finish _bloodline_finish
+
+    _bloodline_query() {
+      setopt localoptions nomultibyte
+      (( $#BUFFER <= 16384 )) || return 0
+      _bloodline_owns_pipe || return 1
+      local reply specs chunk
+      print -rNp -- "B$BUFFER" || return 1
+      # read -d consumes a byte at a time. Read complete chunks when possible,
+      # including replies larger than the pipe buffer.
+      if (( $+builtins[sysread] )); then
+        while true; do
+          sysread -s 8192 -t 0.05 chunk <&p || return 1
+          reply+=$chunk
+          [[ $chunk[-1] == $'\0' ]] && break
+          (( $#reply <= 524288 )) || return 1
+        done
+        reply=${reply%$'\0'}
+      else
+        IFS= read -r -p -t 0.05 -d '' reply || return 1
+      fi
+      _bloodline_suggestion=${reply%%$'\n'*}
+      specs=${reply#*$'\n'}
+      specs=${specs%$'\n'}
+      [[ -n $specs ]] && region_highlight=("${(@f)specs}")
+      return 0
     }
 
     _bloodline_line_init() {
       _bloodline_fresh=1
       _bloodline_shown=0
       POSTDISPLAY=''
+      _bloodline_pairs=()
+      _bloodline_start
       [[ -n $_bloodline_prev_line_init ]] && zle $_bloodline_prev_line_init
     }
 
     _bloodline_redraw() {
+      # Drop closers crossed by navigation or removed by undo/history recall.
+      if (( $#_bloodline_pairs )); then
+        local marker
+        local -i offset
+        while (( $#_bloodline_pairs )); do
+          marker=$_bloodline_pairs[-1]
+          offset=${marker%%:*}
+          if (( offset <= $#RBUFFER )) && [[ $RBUFFER[-offset] == ${marker#*:} ]]; then break; fi
+          _bloodline_pairs[-1]=()
+        done
+      fi
       if (( _bloodline_fresh )) || [[ $BUFFER != "$_bloodline_buffer" ]]; then
         _bloodline_fresh=0
         _bloodline_shown=0
         _bloodline_buffer=$BUFFER
         _bloodline_suggestion=''
         region_highlight=()
-        if [[ -n $BUFFER ]]; then
-          if _bloodline_on BLOODLINE_HIGHLIGHT; then
-            local specs
-            specs=$(command "$_bloodline_bin" highlight --aliases "$_bloodline_aliases" --builtins "$_bloodline_builtins" --functions "$_bloodline_functions" -- "$BUFFER" 2>/dev/null)
-            [[ -n $specs ]] && region_highlight=("${(@f)specs}")
-          fi
-          if _bloodline_on BLOODLINE_SUGGEST; then
-            _bloodline_suggestion=$(_bloodline_recent $_bloodline_suggest_tail | command "$_bloodline_bin" suggest --stdin --histfile "$HISTFILE" -- "$BUFFER" 2>/dev/null)
-          fi
+        if (( _bloodline_editing )) && [[ -n $BUFFER && $BUFFER != *$'\0'* ]]; then
+          _bloodline_query 2>/dev/null || _bloodline_finish
         fi
       fi
-      if [[ -n $_bloodline_suggestion && $CURSOR -eq $#BUFFER ]]; then
+      if [[ -n $_bloodline_suggestion && $CURSOR -eq $#BUFFER && $REGION_ACTIVE -eq 0 ]]; then
         POSTDISPLAY=$_bloodline_suggestion
         if (( ! _bloodline_shown )); then
           _bloodline_shown=1
@@ -93,6 +191,7 @@ if [[ -o interactive && -z $_bloodline_loaded ]]; then
         fi
       else
         POSTDISPLAY=''
+        (( _bloodline_shown )) && region_highlight[-1]=()
         _bloodline_shown=0
       fi
     }
@@ -139,6 +238,130 @@ if [[ -o interactive && -z $_bloodline_loaded ]]; then
       bindkey '^[f' bloodline-accept-word
     fi
 
+    if _bloodline_on BLOODLINE_COMPLETE; then
+      # Use a private completion context. Never run compinit on the user's
+      # behalf or change the matcher list used by ordinary Tab completion.
+      autoload -Uz _generic
+      zle -C bloodline-menu complete-word _generic
+      zstyle ':completion:bloodline-menu:*' menu select=1
+      zstyle ':completion:bloodline-menu:*' matcher-list \
+        'm:{a-zA-Z}={A-Za-z}' 'm:{a-zA-Z}={A-Za-z} r:|?=** l:|?=**'
+      _bloodline_complete() {
+        if (( $+functions[_main_complete] )); then
+          zle bloodline-menu -w
+        else
+          zle .complete-word
+        fi
+      }
+      zle -N bloodline-complete _bloodline_complete
+      bindkey '^[/' bloodline-complete
+    fi
+
+    # Remember only closers inserted by this widget. The length of the
+    # untouched right side identifies the matching closer after nested edits.
+    typeset -ga _bloodline_pairs=()
+    if _bloodline_on BLOODLINE_PAIRS; then
+      _bloodline_pair() {
+        local key=$KEYS close left=$LBUFFER right=$RBUFFER
+        if [[ $WIDGET == bloodline-backspace ]]; then
+          if (( REGION_ACTIVE )); then
+            zle kill-region
+            return
+          fi
+          key=$left[-1]
+        elif [[ -n $right && $key == $right[1] && ${_bloodline_pairs[-1]-} == "$#right:$key" && $left[-1] != \\ ]]; then
+          _bloodline_pairs[-1]=()
+          (( ++CURSOR ))
+          return 0
+        fi
+        case $key in
+          '(') close=')' ;;
+          '[') close=']' ;;
+          '{') close='}' ;;
+          "'"|'"') close=$key ;;
+        esac
+        if [[ $WIDGET == bloodline-backspace ]]; then
+          if [[ -n $close && $right[1] == $close && ${_bloodline_pairs[-1]-} == "$#right:$close" ]]; then
+            _bloodline_pairs[-1]=()
+            RBUFFER=$right[2,-1]
+          fi
+          zle backward-delete-char
+          return
+        fi
+        if [[ -n $close ]] && (( REGION_ACTIVE == 1 )); then
+          local -i lo=$(( CURSOR < MARK ? CURSOR : MARK )) hi=$(( CURSOR > MARK ? CURSOR : MARK ))
+          BUFFER="${BUFFER[1,lo]}$key${BUFFER[lo+1,hi]}$close${BUFFER[hi+1,-1]}"
+          CURSOR=$(( hi+2 ))
+          REGION_ACTIVE=0
+          return
+        fi
+        if [[ -z $close || $#_bloodline_pairs -ge 64 || $left[-1] == \\ ||
+              ( -n $right && $right[1] != [[:space:]] && $right[1] != [\)\]\}] ) ||
+              ( -n $left && $left[-1] != [[:space:]\=\(\[\{\$\;\|\&] ) ||
+              ( $#_bloodline_pairs -gt 0 && ${_bloodline_pairs[-1]} == *[\'\"] ) ]]; then
+          zle self-insert
+          return
+        fi
+        LBUFFER+=$key
+        RBUFFER="$close$right"
+        _bloodline_pairs+=("$#RBUFFER:$close")
+      }
+      zle -N bloodline-pair _bloodline_pair
+      zle -N bloodline-backspace _bloodline_pair
+      local k
+      for k in '(' ')' '[' ']' '{' '}' "'" '"'; do
+        bindkey "$k" bloodline-pair
+      done
+      bindkey '^?' bloodline-backspace
+      bindkey '^H' bloodline-backspace
+    fi
+
+    if _bloodline_on BLOODLINE_SELECTION; then
+      _bloodline_select() {
+        if (( ! REGION_ACTIVE )); then MARK=$CURSOR; REGION_ACTIVE=1; fi
+        if [[ $KEYS == *D ]]; then zle backward-char; else zle forward-char; fi
+      }
+      zle -N bloodline-select _bloodline_select
+      bindkey '^[[1;2D' bloodline-select
+      bindkey '^[[1;2C' bloodline-select
+    fi
+
+    if _bloodline_on BLOODLINE_MOVEMENT; then
+      # Slash is its own stop. Keep punctuation in a path component intact.
+      _bloodline_move() {
+        if [[ $KEYS == *';4'[CD] ]]; then
+          if (( ! REGION_ACTIVE )); then MARK=$CURSOR; REGION_ACTIVE=1; fi
+        elif [[ $KEYS == *C && -n $POSTDISPLAY ]] && (( $+functions[_bloodline_accept_word] )); then
+          _bloodline_accept_word
+          return
+        else
+          REGION_ACTIVE=0
+        fi
+        local segment
+        if [[ $KEYS == *D ]]; then
+          segment=${LBUFFER##*[/[:space:]]}
+          if [[ -z $segment ]]; then
+            if [[ $LBUFFER[-1] == / ]]; then segment=/; else segment=${LBUFFER##*[^[:space:]]}; fi
+          fi
+          (( CURSOR -= $#segment ))
+        else
+          segment=${RBUFFER%%[/[:space:]]*}
+          if [[ -z $segment ]]; then
+            if [[ $RBUFFER[1] == / ]]; then segment=/; else segment=${RBUFFER%%[^[:space:]]*}; fi
+          fi
+          (( CURSOR += $#segment ))
+        fi
+        return 0
+      }
+      zle -N bloodline-move _bloodline_move
+      bindkey '^[[1;3D' bloodline-move
+      bindkey '^[[1;3C' bloodline-move
+      if _bloodline_on BLOODLINE_SELECTION; then
+        bindkey '^[[1;4D' bloodline-move
+        bindkey '^[[1;4C' bloodline-move
+      fi
+    fi
+
     if _bloodline_on BLOODLINE_HISTORY; then
       _bloodline_history() {
         zle -I
@@ -183,15 +406,54 @@ if [[ -o interactive && -z $_bloodline_loaded ]]; then
           fi
         fi
         _bloodline_cmd_start=''
-        local left
-        left=$(command "$_bloodline_bin" prompt left --status $rc --duration-ms $ms --cwd "$PWD" 2>/dev/null)
-        if [[ -n $left ]]; then
-          PROMPT=$left
-        else
-          PROMPT='%1~ %# '
-        fi
-        RPROMPT=$(command "$_bloodline_bin" prompt right --duration-ms $ms 2>/dev/null)
+        _bloodline_prompt_close
+        PROMPT='%1~ %(?.%F{green}.%F{red})❯%f '
+        RPROMPT=''
+        # Read both halves from one process. The fallback stays usable while
+        # git runs. Closing the pipe on line finish discards late results.
+        exec {_bloodline_prompt_fd}< <(command "$_bloodline_bin" prompt both --status $rc --duration-ms $ms --cwd "$PWD" 2>/dev/null)
+        zle -F -w $_bloodline_prompt_fd bloodline-prompt-ready
       }
+      typeset -gi _bloodline_prompt_fd=-1
+      typeset -g _bloodline_left='' _bloodline_right=''
+      _bloodline_prompt_close() {
+        if (( _bloodline_prompt_fd >= 0 )); then
+          zle -F $_bloodline_prompt_fd 2>/dev/null
+          exec {_bloodline_prompt_fd}<&-
+          _bloodline_prompt_fd=-1
+        fi
+        return 0
+      }
+      _bloodline_prompt_ready() {
+        [[ $1 == $_bloodline_prompt_fd ]] || return 0
+        local lhs rhs
+        if IFS= read -r -u $1 -d '' lhs && IFS= read -r -u $1 -d '' rhs && [[ -n $lhs ]]; then
+          _bloodline_left=$lhs
+          _bloodline_right=$rhs
+          # With PROMPT_SUBST, expand data indirectly so directory and branch
+          # names containing shell syntax are never interpreted as code.
+          if [[ -o promptsubst ]]; then
+            PROMPT='${_bloodline_left}'
+            RPROMPT='${_bloodline_right}'
+          else
+            PROMPT=$lhs
+            RPROMPT=$rhs
+          fi
+          zle reset-prompt
+        fi
+        _bloodline_prompt_close
+      }
+      zle -N bloodline-prompt-ready _bloodline_prompt_ready
+      add-zle-hook-widget line-finish _bloodline_prompt_close
+      if [[ ${BLOODLINE_TRANSIENT:-0} == 1 ]]; then
+        _bloodline_transient() {
+          PROMPT='${BLOODLINE_FINAL_PROMPT:-❯ }'
+          [[ -o promptsubst ]] || PROMPT=${BLOODLINE_FINAL_PROMPT:-'❯ '}
+          RPROMPT=''
+          zle reset-prompt
+        }
+        add-zle-hook-widget line-finish _bloodline_transient
+      fi
       autoload -Uz add-zsh-hook
       add-zsh-hook preexec _bloodline_preexec
       add-zsh-hook precmd _bloodline_precmd
