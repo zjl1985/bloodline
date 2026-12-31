@@ -58,3 +58,15 @@ test "a partially typed case bracket always advances" {
     assert has_token("case x in [", .Glob, "[")
     assert has_token("case x in []) echo one ;; esac", .Builtin, "echo")
 }
+
+test "heredoc quote removal preserves literal backslashes and embedded quotes" {
+    let text = "cat <<'a\\b' <<\"c'd\"\nfirst\na\\b\nsecond\nc'd\necho after"
+    assert has_token(text, .Redir, "a\\b")
+    assert has_token(text, .Redir, "c'd")
+    assert has_token(text, .Builtin, "echo")
+    assert unquote_delimiter("\"中\\文\"") == "中\\文"
+    assert unquote_delimiter("E\\OF") == "EOF"
+    let empty = "cat <<''\nbody\n\nprintf after"
+    for span in lex(empty, []) { assert span.start < span.end }
+    assert has_token(empty, .Builtin, "printf")
+}

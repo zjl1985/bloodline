@@ -8,8 +8,31 @@ struct HereDocument {
     pub quoted: bool,
 }
 
+// Remove shell quoting without expanding the delimiter. A backslash inside
+// single quotes is data. Double quotes only escape a small set of characters.
 fn unquote_delimiter(move word: str) -> str {
-    word.replace("'", "").replace("\"", "").replace("\\", "")
+    let out = std.bytes.Bytes.new()
+    let quote = 0u8
+    let i: u64 = 0
+    while i < word.len() {
+        let c = word.byte(i)
+        i += 1
+        if c == B_SQUOTE || c == B_DQUOTE {
+            if quote == 0u8 { quote = c; continue }
+            if quote == c { quote = 0u8; continue }
+        }
+        if c == B_BACKSLASH && quote != B_SQUOTE && i < word.len() {
+            let next = word.byte(i)
+            if next == B_NL { i += 1; continue }
+            if quote == 0u8 || next == B_DOLLAR || next == B_BTICK || next == B_DQUOTE || next == B_BACKSLASH {
+                out.push_byte(next)
+                i += 1
+                continue
+            }
+        }
+        out.push_byte(c)
+    }
+    out.to_str() ?? word
 }
 
 fn here_data(line: str, from: u64, docs: [HereDocument], mut spans: Vec<Span>) -> u64 {
@@ -40,7 +63,7 @@ fn here_data(line: str, from: u64, docs: [HereDocument], mut spans: Vec<Span>) -
             }
         }
         if !matched { return p }
-        spans.push(Span { start: p, end, kind: .Redir })
+        if p < end { spans.push(Span { start: p, end, kind: .Redir }) }
         p = if end < line.len() { end + 1 } else { end }
     }
     p
