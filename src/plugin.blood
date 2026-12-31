@@ -405,7 +405,34 @@ pub fn list_files(root: str) -> Vec<str> needs { std.sys.Fs } {
 
 /// The files of a plugin that its `use` patterns select, or, without `use`, the files
 /// matched by the first pattern of `match_globs` that matches anything.
+/// Whether `pat` has a glob character in it.
+fn has_glob_char(pat: str) -> bool {
+    pat.contains("*") || pat.contains("?") || pat.contains("[") || pat.contains("\\")
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == .File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
 pub fn plugin_files(p: Plugin, root: str, match_globs: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let literal = true
+    for g in p.use_globs {
+        if has_glob_char(g) { literal = false }
+    }
+    if literal && !p.use_globs.is_empty() {
+        // Plain paths need no directory walk.
+        let out: Vec<str> = []
+        for g in p.use_globs {
+            if is_file(std.path.join(root, g.clone())) { out.push(g.clone()) }
+        }
+        out.sort()
+        return out
+    }
     let all = list_files(root)
     if !p.use_globs.is_empty() {
         let out: Vec<str> = []

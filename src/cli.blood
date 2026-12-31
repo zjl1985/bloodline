@@ -661,7 +661,15 @@ fn plugin_source(paths: Paths) -> u8 needs { std.sys.Host } {
             missing.push(p.name.clone())
             continue
         }
-        let files = plugin_files(p, root, cfg.match_globs)
+        // Only the templates that source files need the file list.
+        let needs_files = false
+        for t in p.apply {
+            if t == "source" || t == "defer" { needs_files = true }
+        }
+        for t in cfg.apply {
+            if t == "source" || t == "defer" { needs_files = true }
+        }
+        let files: Vec<str> = if needs_files { plugin_files(p, root, cfg.match_globs) } else { [] }
         let s = if p.apply.is_empty() { plugin_script(root, files, cfg.apply) } else { plugin_script(root, files, p.apply) }
         for t in s.unsupported {
             std.sys.Stdio.eprintln("bloodline: plugin '${p.name}': template '$t' is not supported; skipping it")
