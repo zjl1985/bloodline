@@ -237,7 +237,8 @@ fn is_executable(path: str) -> bool needs { std.sys.Fs } {
 fn in_path(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     if name.is_empty() || name.contains("/") { return false }
     for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
-        let full = if dir.is_empty() { name.clone() } else { std.path.join(dir, name.clone()) }
+        // an empty entry means the current directory
+        let full = std.path.join(if dir.is_empty() { "." } else { dir }, name)
         if is_executable(full) { return true }
     }
     false
