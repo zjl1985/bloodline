@@ -396,6 +396,11 @@ const ZSH_MENU: str = r##"
       _bl_context
       [[ -n $_bl_query || -n $_bl_command_name ]] || return 0
       [[ -n $_bl_command_name || $#_bl_query -ge 2 ]] || return 0
+      # A complete command is ready to run. Leave alternatives to explicit Tab.
+      if [[ -z $_bl_command_name && -z $_bl_param ]] &&
+         (( ${+aliases[$_bl_query]} || ${+builtins[$_bl_query]} || ${+functions[$_bl_query]} || ${+commands[$_bl_query]} )); then
+        return 0
+      fi
       _bl_menu_trigger=0
       _bl_begin_menu
     }

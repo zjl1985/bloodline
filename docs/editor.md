@@ -17,6 +17,7 @@ to explore session commands.
 | `BLOODLINE_PROMPT` | 1 | Prompt and custom prompt widgets. Set to 0 for Starship or another theme |
 | `BLOODLINE_SELECTION`, `BLOODLINE_PAIRS`, `BLOODLINE_MOVEMENT` | 1 | Selection, paired insertion and component movement respectively |
 | `BLOODLINE_COMMAND` | 1 | Install the `bloodline` session function |
+| `BLOODLINE_HOVER` | 1 | Set to 0 to track clicks and drags only. Alt+T still shows tooltips |
 | `BLOODLINE_MOUSE` | smart | `smart`, `simple`, `disabled` or `0` |
 | `BLOODLINE_AUTO_SUGGEST`, `BLOODLINE_AUTO_INLINE` | 1 | Automatic popup and automatic ghost completion |
 | `BLOODLINE_ANIMATIONS`, `BLOODLINE_EXTENDED_KEYS` | 1 | Animation and keyboard protocol negotiation |

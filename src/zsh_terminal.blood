@@ -37,7 +37,11 @@ const ZSH_TERMINAL: str = r##"
     }
     _bl_mouse_enable() {
       if [[ $_bl_cfg[mode] != disabled ]] && (( ! _bl_mouse && _bl_terminal && ! _bl_normal_mode )); then
-        _bl_emit $'\e[?1006h\e[?1003h'
+        if [[ ${BLOODLINE_HOVER:-1} == 0 ]]; then
+          _bl_emit $'\e[?1006h\e[?1002h'
+        else
+          _bl_emit $'\e[?1006h\e[?1003h'
+        fi
         _bl_mouse=1 _bl_mouse_paused=0
         _bl_request_position
       fi
@@ -263,6 +267,7 @@ const ZSH_TERMINAL: str = r##"
       fields=("${(@s:;:)report}")
       b=$fields[1] x=$fields[2] y=$fields[3]
       button=$(( b & 3 )) move=$(( b & 32 )) wheel=$(( b & 64 ))
+      if (( move && button == 3 )) && [[ ${BLOODLINE_HOVER:-1} == 0 ]]; then return 0; fi
       if [[ $ch == M ]] && (( !move && !wheel )); then down=1; fi
       [[ $_bl_cfg[mouse-debug] == true ]] && _bl_debug_text="mouse $b @ $x,$y $ch · line $_bl_origin_row"
       (( x <= COLUMNS && y <= LINES )) || return 0
@@ -332,7 +337,7 @@ const ZSH_TERMINAL: str = r##"
         if (( row <= last + _bl_menu_rows && index <= $#_bl_values )); then
           _bl_pointer pointer
           if (( down && button == 0 )); then _bl_selected=$index; _bl_menu_accept
-          elif (( move )); then _bl_unpreview; _bl_selected=$index; _bl_preview_choice; fi
+          elif (( move && index != _bl_selected )); then _bl_unpreview; _bl_selected=$index; _bl_preview_choice; fi
         fi
         return 0
       fi

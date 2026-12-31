@@ -47,6 +47,14 @@ printf 'Options:\\n  -v, --verbose   Be loud\\n  -q, --quiet     Be quiet\\n'
 """,
 }
 
+with Session(binary, before="BLOODLINE_HOVER=0\nalias ls='eza --icons'") as s:
+    check(s.probe("ls", .4), buffer="ls", menu="", mouse=1)
+    assert b"\x1b[?1002h" in s.trace and b"\x1b[?1003h" not in s.trace
+    check(s.probe("\x1b[<35;10;8M"), buffer="ls", tip="")
+    wait_for(s, "\t", menu="menu")
+    check(s.probe("\x1b", .1), buffer="ls", menu="")
+    check(s.probe("\x15echo", .4), buffer="echo", menu="")
+
 with Session(binary, files=files, env={"LS_COLORS": "*.txt=01;35:di=34"}) as s:
     d = wait_for(s, "cat al", menu="menu", index=0)
     assert "alpha.txt" in d["choices"] and "\x1b[01;35m" in d["message"], d
