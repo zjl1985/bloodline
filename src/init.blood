@@ -54,6 +54,7 @@ if [[ -o interactive && -z $_bloodline_loaded ]]; then
       _bloodline_fresh=1
       _bloodline_shown=0
       POSTDISPLAY=''
+      [[ -n $_bloodline_prev_line_init ]] && zle $_bloodline_prev_line_init
     }
 
     _bloodline_redraw() {
@@ -85,6 +86,12 @@ if [[ -o interactive && -z $_bloodline_loaded ]]; then
         _bloodline_shown=0
       fi
     }
+    # Keep a zle-line-init widget that was already defined: it may set the terminal up.
+    typeset -g _bloodline_prev_line_init=''
+    if [[ ${widgets[zle-line-init]:-} == user:* ]]; then
+      zle -N bloodline-prev-line-init ${widgets[zle-line-init]#user:}
+      _bloodline_prev_line_init=bloodline-prev-line-init
+    fi
     zle -N zle-line-init _bloodline_line_init
     zle -N zle-line-pre-redraw _bloodline_redraw
 
