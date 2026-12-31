@@ -32,7 +32,7 @@ fn index_of(s: str, c: u8) -> u64 {
 fn takes_value(name: str) -> bool {
     match name {
         "histfile" | "query" | "limit" | "rows" | "out-fd" | "profile" | "config-file" | "data-dir" | "status" | "duration-ms" | "cwd" | "aliases" | "entries" => true,
-        "github" | "gist" | "git" | "local" | "proto" | "rev" | "tag" | "branch" | "dir" | "use" | "apply" | "profiles" => true,
+        "github" | "gist" | "git" | "local" | "inline" | "proto" | "rev" | "tag" | "branch" | "dir" | "use" | "apply" | "profiles" => true,
         _ => false,
     }
 }
@@ -275,7 +275,7 @@ subcommands:
   info NAME            show one plugin in detail
 
 sources (add):
-  --github OWNER/REPO   --gist ID   --git URL   --local DIR
+  --github OWNER/REPO   --gist ID   --git URL   --local DIR   --inline CODE
 
 plugin options (add):
   --proto https|ssh|git  --rev SHA  --tag TAG  --branch NAME  --dir PATH
@@ -431,6 +431,7 @@ fn plugin_list(paths: Paths) -> u8 needs { std.sys.Host } {
         line.push("  ")
         line.push(match p.source {
             .Local { .. } => "linked",
+            .Inline { .. } => "inline",
             .Invalid { .. } => "invalid",
             _ => {
                 let state = "not locked"
@@ -501,7 +502,11 @@ fn plugin_add(a: Args, config: str) -> u8 needs { std.sys.Host } {
         fields.push(("local", toml.format_toml_string(v)))
         sources += 1
     }
-    if sources != 1 { return die("plugin add: expected exactly one of --github, --gist, --git, --local") }
+    if a.value("inline") is .Some(v) {
+        fields.push(("inline", toml.format_toml_string(v)))
+        sources += 1
+    }
+    if sources != 1 { return die("plugin add: expected exactly one of --github, --gist, --git, --local, --inline") }
     let refs: u64 = 0
     if a.value("rev") is .Some(v) {
         fields.push(("rev", toml.format_toml_string(v)))
@@ -614,6 +619,7 @@ fn plugin_sync(a: Args, paths: Paths, mode: Mode) -> u8 needs { std.sys.Host } {
         lock.plugins.retain({ l => l.name != p.name })
         let where = match p.source {
             .Local { path } => expand_tilde(path, paths.home),
+            .Inline { .. } => "",
             _ => repo_subdir(clone_url(p.source, p.proto)),
         }
         lock.plugins.push(LockedPlugin { name: p.name.clone(), kind: source_kind(p.source), url: r.url.clone(), commit: r.commit.clone(), dir: where })
@@ -638,6 +644,16 @@ fn plugin_source(paths: Paths) -> u8 needs { std.sys.Host } {
         if !is_active(p, paths.profile) { continue }
         if p.source is .Invalid { reason } {
             std.sys.Stdio.eprintln("bloodline: plugin '${p.name}': $reason; skipping it")
+            continue
+        }
+        if p.source is .Inline { code } {
+            let inline = if p.apply.is_empty() { inline_script(code, cfg.apply) } else { inline_script(code, p.apply) }
+            for t in inline.unsupported {
+                std.sys.Stdio.eprintln("bloodline: plugin '${p.name}': template '$t' is not supported for inline code; skipping it")
+            }
+            for l in inline.lines {
+                lines.push(l.clone())
+            }
             continue
         }
         let root = plugin_root(p, paths.data, paths.home)

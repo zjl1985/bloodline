@@ -13,6 +13,8 @@ pub enum Source {
     Gist { id: str },
     Git { url: str },
     Local { path: str },
+    /// Shell code that is evaluated as it is, the way sheldon's `inline` plugins are.
+    Inline { code: str },
     Invalid { reason: str },
 }
 
@@ -99,6 +101,10 @@ fn parse_plugin(name: str, move fields: Vec<toml.Entry>, mut warnings: Vec<str>)
                     }
                     "local" => {
                         p.source = .Local { path: v }
+                        found += 1
+                    }
+                    "inline" => {
+                        p.source = .Inline { code: v }
                         found += 1
                     }
                     "remote" => {
@@ -197,6 +203,7 @@ pub fn source_kind(s: Source) -> str {
         .Gist { .. } => "gist",
         .Git { .. } => "git",
         .Local { .. } => "local",
+        .Inline { .. } => "inline",
         .Invalid { .. } => "invalid",
     }
 }
@@ -211,6 +218,7 @@ pub fn describe(s: Source) -> str {
         .Gist { id } => d.push(id),
         .Git { url } => d.push(url),
         .Local { path } => d.push(path),
+        .Inline { .. } => d.push("shell code"),
         .Invalid { reason } => d.push(reason),
     }
     d
@@ -457,6 +465,13 @@ fn apply_template(mut s: Script, t: str, root: str, files: [str]) {
             line.push(" $$fpath )")
             s.lines.push(line)
         }
+        "defer" => {
+            // needs the zsh-defer function (romkatv/zsh-defer)
+            for f in files {
+                let path = shell_quote(std.path.join(root, f))
+                s.lines.push("zsh-defer -m -p -r source $path")
+            }
+        }
         _ => s.unsupported.push(t.clone()),
     }
 }
@@ -467,6 +482,22 @@ pub fn plugin_script(root: str, files: [str], apply: [str]) -> Script {
     let s = Script {}
     for t in apply {
         apply_template(mut s, t, root, files)
+    }
+    s
+}
+
+/// The lines of an inline plugin: its code, as it is, when `apply` sources it.
+pub fn inline_script(code: str, apply: [str]) -> Script {
+    let s = Script {}
+    for t in apply {
+        match t {
+            "source" => {
+                for line in code.lines() {
+                    s.lines.push(line.clone())
+                }
+            }
+            _ => s.unsupported.push(t.clone()),
+        }
     }
     s
 }
@@ -556,6 +587,10 @@ pub fn install(p: Plugin, data: str, home: str, mode: Mode) -> Installed needs {
             r.root = join_dir(expand_tilde(path, home), p.dir)
             r.status = "checked"
             if !is_dir(r.root) { r.error = "directory not found: ${r.root}" }
+            return r
+        }
+        .Inline { .. } => {
+            r.status = "checked"
             return r
         }
         .Invalid { reason } => {
@@ -660,6 +695,7 @@ pub fn install(p: Plugin, data: str, home: str, mode: Mode) -> Installed needs {
 pub fn plugin_root(p: Plugin, data: str, home: str) -> str {
     match p.source {
         .Local { path } => join_dir(expand_tilde(path, home), p.dir),
+        .Inline { .. } => "",
         .Invalid { .. } => "",
         _ => join_dir(std.path.join(data, repo_subdir(clone_url(p.source, p.proto))), p.dir),
     }

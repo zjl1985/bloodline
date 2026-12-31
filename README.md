@@ -113,13 +113,15 @@ If `~/.config/bloodline/plugins.toml` does not exist, bloodline reads
 `~/.config/sheldon/plugins.toml` instead, so an existing sheldon setup keeps working
 after `bloodline plugin lock`. `add` and `remove` then edit that file.
 
-Supported: `github`, `gist`, `git` and `local` sources, `proto`, `rev` / `tag` / `branch`,
-`dir`, `use`, `apply` (`source`, `PATH`, `path`, `fpath`), `profiles`, the global `match`
-and `apply` defaults.
+Supported: `github`, `gist`, `git` and `local` sources, `inline` plugins (shell code that
+is evaluated as it is), `proto`, `rev` / `tag` / `branch`, `dir`, `use`, `apply` (`source`,
+`PATH`, `path`, `fpath`, `defer`), `profiles`, the global `match` and `apply` defaults.
 
-Not supported yet: `remote` sources, `hooks`, and custom templates (including `defer`).
-A plugin that uses one of them is reported and skipped, or its template is, and
-everything else still loads.
+`defer` sources each file with `zsh-defer -m -p -r`, so the
+[zsh-defer](https://github.com/romkatv/zsh-defer) plugin has to be loaded first.
+
+Not supported yet: `remote` sources, `hooks`, and custom templates. A plugin that uses
+one of them is reported and skipped, or its template is, and everything else still loads.
 
 ## Commands
 

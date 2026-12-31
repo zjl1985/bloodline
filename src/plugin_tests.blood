@@ -158,8 +158,8 @@ test "shell quoting" {
 }
 
 test "plugin script" {
-    let s = plugin_script("/plug", ["a.zsh", "sub/b.zsh"], ["source", "PATH", "path", "fpath", "defer"])
-    assert s.unsupported.len() == 1 && s.unsupported[0] == "defer"
+    let s = plugin_script("/plug", ["a.zsh", "sub/b.zsh"], ["source", "PATH", "path", "fpath", "custom"])
+    assert s.unsupported.len() == 1 && s.unsupported[0] == "custom"
     assert s.lines.len() == 5
     assert s.lines[0] == "source '/plug/a.zsh'"
     assert s.lines[1] == "source '/plug/sub/b.zsh'"
@@ -168,6 +168,30 @@ test "plugin script" {
     assert s.lines[4] == "fpath=( '/plug' $$fpath )"
     let empty = plugin_script("/plug", [], ["fpath"])
     assert empty.lines.len() == 1 && empty.lines[0] == "fpath=( '/plug' $$fpath )"
+}
+
+test "the defer template" {
+    let s = plugin_script("/plug", ["a.zsh"], ["defer", "fpath"])
+    assert s.unsupported.len() == 0
+    assert s.lines.len() == 2
+    assert s.lines[0] == "zsh-defer -m -p -r source '/plug/a.zsh'"
+    assert s.lines[1] == "fpath=( '/plug' $$fpath )"
+}
+
+test "inline plugins" {
+    let c = parse_config("shell = \"zsh\"\n[plugins.init]\ninline = 'echo hi'\n")?
+    assert c.plugins.len() == 1
+    assert c.plugins[0].source == .Inline { code: "echo hi" }
+    assert c.warnings.len() == 0
+    assert source_kind(c.plugins[0].source) == "inline"
+    let s = inline_script("echo one\necho two", ["source"])
+    assert s.lines.len() == 2
+    assert s.lines[0] == "echo one"
+    assert s.lines[1] == "echo two"
+    assert s.unsupported.len() == 0
+    let d = inline_script("echo one", ["defer"])
+    assert d.lines.len() == 0
+    assert d.unsupported.len() == 1
 }
 
 test "adding and removing plugins keeps comments" {
