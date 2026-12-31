@@ -155,6 +155,8 @@ Every command takes `--help`.
 - The picker shows one line per entry and does not highlight matched characters.
 - Here-documents, `case` patterns and `for` loops are only approximated by the highlighter.
 - The prompt runs `git status` synchronously.
+- Two plugins that point at the same repository share one clone (keyed by host and
+  path), so pinning them to different revisions does not work.
 - flyline features that bloodline does not have yet: agent mode, completion synthesis,
   tooltips, mouse support in the line editor, prompt animations and transient prompts.
 
