@@ -1,0 +1,304 @@
+namespace bloodline
+
+const ZSH_RUNTIME: str = r##"
+    # Every asynchronous producer owns a descriptor registered with ZLE. Closing
+    # it unregisters the callback, so a late result cannot reach a new buffer.
+    typeset -gA _bl_chunks
+    typeset -gi _bl_timer=-1 _bl_period=0 _bl_last_pos=-1 _bl_redrawing=0 _bl_startup_pending=0
+    typeset -gi _bl_cell_width=1 _bl_menu_rows=0 _bl_dir_index=0
+    typeset -gF 6 _bl_last_activity=0 _bl_auto_due=0 _bl_startup_due=0 _bl_next_idle=0
+    typeset -g _bl_message='' _bl_last_message='' _bl_debug_text='' _bl_last_line=''
+    _bl_close_fd() {
+      local fd=$1
+      (( fd >= 0 )) || return 0
+      unset "_bl_chunks[$fd]"
+      zle -F "$fd" 2>/dev/null
+      { exec {fd}<&- } 2>/dev/null
+      return 0
+    }
+    _bl_read_fd() {
+      setopt localoptions nomultibyte
+      local fd=$1 chunk
+      local -i result
+      if (( $+builtins[sysread] )); then
+        while true; do
+          sysread -t 0 -s 8192 -i "$fd" chunk 2>/dev/null
+          result=$?
+          (( result == 4 )) && return 1
+          (( result == 0 )) || break
+          _bl_chunks[$fd]+=$chunk
+          if (( $#_bl_chunks[$fd] > $2 )); then _bl_chunks[$fd]=''; break; fi
+        done
+        REPLY=$_bl_chunks[$fd]
+      else
+        REPLY=''
+        while IFS= read -r -u "$fd" -k 1 chunk && (( $#REPLY < $2 )); do REPLY+=$chunk; done
+      fi
+      _bl_close_fd "$fd"
+    }
+    _bl_timer_close() {
+      if (( _bl_timer >= 0 )); then _bl_close_fd "$_bl_timer"; _bl_timer=-1; fi
+      _bl_period=0
+    }
+    _bl_schedule() {
+      (( _bl_active )) || return 0
+      local -i period=0
+      if [[ $_bl_cfg[show-animations] == true ]] && (( _bl_has_animation || _bl_animated || _bl_cursor_active || _bl_matrix || _bl_egg )); then
+        # Negative periods denote hertz. Use a monotonic clock for frames.
+        period=$(( -_bl_cfg[set-frame-rate] ))
+      elif (( _bl_auto_due || _bl_startup_pending || _bl_leader_until )); then period=4
+      elif [[ ( $_bl_cfg[show-animations] == true && $_bl_cfg[matrix-animation] != off ) || $_bl_clock == 1 ]]; then
+        period=$(( int(100.0 / _bl_cfg[set-idle-frame-rate] + 0.5) ))
+        (( period > 100 )) && period=100
+        (( period < 1 )) && period=1
+      fi
+      (( period == _bl_period )) && return 0
+      _bl_timer_close
+      (( period )) || return 0
+      _bl_period=$period
+      if (( period < 0 || ! $+builtins[zselect] )); then
+        local -i fps=$(( period < 0 ? -period : 25 ))
+        exec {_bl_timer}< <(command "$_bloodline_bin" pulse --fps "$fps" 2>/dev/null)
+      else
+        exec {_bl_timer}< <(
+          while true; do
+            zselect -t "$period"
+            print -rn -- t || break
+          done 2>/dev/null
+        )
+      fi
+      zle -F -w "$_bl_timer" bloodline-tick
+    }
+    _bl_tick() {
+      [[ $1 == $_bl_timer && $_bl_active == 1 ]] || return 0
+      # A timer callback restarts ZLE's prefix timeout. Yield completely
+      # while ZLE waits for the rest of Esc, a leader or a UTF-8 sequence.
+      # The next normal redraw restarts the timer with the same settings.
+      if [[ -n $KEYS ]]; then _bl_timer_close; return 0; fi
+      local chunk
+      if (( $+builtins[sysread] )); then sysread -i "$1" -s 256 -t 0 chunk || { _bl_timer_close; return 0; }
+      else read -k 1 -u "$1" chunk || { _bl_timer_close; return 0; }; fi
+      local -i repaint=0 refresh_prompt=0
+      if (( _bl_startup_pending && EPOCHREALTIME >= _bl_startup_due )); then
+        _bl_startup_pending=0
+        _bl_terminal_start
+        if (( $#_bl_widgets )); then refresh_prompt=1; fi
+      fi
+      if (( _bl_auto_due && EPOCHREALTIME >= _bl_auto_due )); then
+        _bl_auto_due=0
+        _bl_auto
+      fi
+      if (( _bl_leader_until && EPOCHREALTIME >= _bl_leader_until )); then _bl_leader_until=0; refresh_prompt=1; fi
+      if (( _bl_clock && EPOCHREALTIME >= _bl_next_idle )); then
+        (( _bl_next_idle=EPOCHREALTIME + 1.0/_bl_cfg[set-idle-frame-rate] ))
+        refresh_prompt=1
+      fi
+      if [[ $_bl_cfg[show-animations] == true ]]; then
+        (( _bl_has_animation )) && refresh_prompt=1
+        (( _bl_cursor_active || _bl_animated || _bl_egg )) && repaint=1
+        if [[ $_bl_cfg[matrix-animation] != off ]]; then _bl_matrix_frame; fi
+      fi
+      if (( refresh_prompt )) && _bloodline_on BLOODLINE_PROMPT; then
+        _bl_prompt_render
+        zle reset-prompt
+        if [[ -n $_bl_last_message || -n $POSTDISPLAY ]]; then repaint=1; fi
+      fi
+      if (( repaint )); then _bloodline_redraw; zle -R; fi
+      _bl_schedule
+    }
+    zle -N bloodline-tick _bl_tick
+
+    _bl_activity() {
+      _bl_last_activity=$EPOCHREALTIME
+      _bl_tooltip=''
+      if (( _bl_matrix )); then _bl_matrix=0; _bl_matrix_clear; fi
+      if [[ $_bl_cfg[mode] == smart && $_bl_mouse_paused == 1 ]]; then
+        _bl_mouse_enable
+        if (( $#_bl_widgets )); then _bl_prompt_render; zle reset-prompt; fi
+      fi
+      return 0
+    }
+    typeset -ga _bl_lessons=(
+      'Type echo hello and press Enter. Escape leaves the walkthrough.'
+      'Type ech. Right accepts a suggestion. Ctrl+Right takes just a word.'
+      'Clear with Ctrl+U. Type bloodline se, press Tab to browse and Enter to choose.'
+      'Ctrl+R searches old commands. Alt+R recovers lines cancelled with Ctrl+C.'
+      'Hover over a word for a tooltip. Alt+T works without a mouse. Escape toggles capture.'
+      'At the beginning of a line, press Left. Arrows choose a folder. Enter changes directory.'
+      'Hold Shift while moving to select text. Type a quote to wrap it or Backspace to delete it.'
+      'Type an opening bracket at a word boundary. Backspace removes the empty pair.'
+      'Alt+Left stops at slashes. Ctrl+Left moves across a complete word.'
+      'Try bloodline key list Right. You can bind a chain of actions to a single key.'
+      'Try bloodline set-style --default-theme light or dark.'
+      'Try bloodline set-cursor --backend bloodline --effect fade for a pulsing cursor.'
+      'Run bloodline settings to review changes. Add the commands to .zshrc to keep them.'
+      'All done. Escape closes the tutorial. Run bloodline run-tutorial to return.'
+    )
+    _bl_tutorial_go() {
+      if [[ -z $_bl_tutorial ]]; then _bl_tutorial=1
+      else (( _bl_tutorial += $1 )); fi
+      (( _bl_tutorial < 1 )) && _bl_tutorial=1
+      if (( _bl_tutorial > $#_bl_lessons )); then _bl_tutorial=''; fi
+      return 0
+    }
+    _bl_hint() {
+      _bl_message="${_bl_sgr[tutorial-hint]-}$_bl_tutorial/$#_bl_lessons  $_bl_lessons[_bl_tutorial]"
+      _bl_message+=$'\n''‹ Previous    Next ›    Alt+P / Alt+N    Esc to exit'
+    }
+    # Reserve rows with ZLE so it erases them on the next keystroke. ZLE
+    # quotes ESC in -M text, so write the styled rows to the terminal while
+    # the message area is open, then return to its first cell.
+    _bl_message_rows() {
+      emulate -L zsh
+      setopt extendedglob
+      local -a lines rows
+      local reserve='' payload='' text line REPLY
+      local -i width=$(( COLUMNS - 1 )) height=$(( LINES - 2 ))
+      (( width > 2 && height > 0 )) || return 0
+      if [[ $TERM == (dumb|unknown|'') ]]; then zle -M "${1//$'\e'\[[0-9\;:]#m/}"; return; fi
+      lines=("${(@f)1}")
+      for line in "${lines[@]}"; do
+        text=${line//$'\e'\[[0-9\;:]#m/}
+        _bl_width "$text"
+        # Never let a very long label wrap into the next logical row.
+        if (( REPLY > width )); then line="${(mr:width-1:)text}…"; fi
+        rows+=("$line")
+        (( $#rows >= height )) && break
+      done
+      repeat $(( $#rows-1 )); do reserve+=$'\n'; done
+      zle -M "$reserve"
+      payload="${(pj:\r\n:)rows}"
+      (( $#rows > 1 )) && payload+=$'\e['"$(( $#rows-1 ))"A
+      _bl_emit "$payload"$'\e[0m\r'
+      if (( _bl_origin_row > LINES - $#rows )); then _bl_origin_row=$(( LINES - $#rows )); fi
+      return 0
+    }
+    _bl_paint_message() {
+      _bl_message=$_bl_rain
+      if [[ $_bl_stream == terminal ]]; then
+        local -i start=$(( $#_bl_messages > 20 ? $#_bl_messages - 19 : 1 ))
+        _bl_message="${(F)_bl_messages[start,-1]}"
+      fi
+      if [[ -n $_bl_tutorial ]]; then _bl_hint; fi
+      if [[ -n $_bl_history_info && -n $POSTDISPLAY && $POSTDISPLAY == "$_bloodline_suggestion" ]]; then
+        _bl_message="${_bl_history_info//[[:cntrl:]]/ }"
+      fi
+      if [[ -n $_bl_menu_mode ]]; then _bl_menu_paint; fi
+      [[ -n $_bl_debug_text ]] && _bl_message="${_bl_sgr[key-sequence-style]-}$_bl_debug_text"
+      [[ -n $_bl_tooltip ]] && _bl_message="${_bl_sgr[tooltip]-}$_bl_tooltip"
+      (( _bl_popup )) && _bl_message="${_bl_sgr[right-click-menu]-} Copy   Cut   Paste   Select all   Undo   Redo   Tutorial "
+      if [[ -n $_bl_message ]]; then _bl_message_rows "$_bl_message"
+      elif [[ -n $_bl_last_message ]]; then zle -M ''; fi
+      _bl_last_message=$_bl_message
+      return 0
+    }
+
+    _bloodline_redraw() {
+      (( _bl_active && ! _bl_redrawing )) || return 0
+      emulate -L zsh
+      setopt extendedglob
+      local -F 6 started=$EPOCHREALTIME
+      local -i changed=0
+      _bl_redrawing=1
+      {
+        if (( _bl_last_cols != COLUMNS || _bl_last_rows != LINES )); then _bl_resize; fi
+        if [[ -n $_bl_preview && $BUFFER != "$_bl_preview" ]]; then _bl_unpreview; fi
+        if [[ -n $_bl_menu_mode && -z $_bl_preview && ( $BUFFER != "$_bl_menu_line" || $CURSOR -ne $_bl_point ) ]]; then
+          _bl_menu_close
+        fi
+        if [[ $_bl_last_line != "$BUFFER" || $_bl_last_pos -ne $CURSOR ]]; then
+          _bl_activity
+          if [[ $_bl_last_line != "$BUFFER" ]]; then
+            changed=1
+            [[ $_bl_dismiss != "$BUFFER" ]] && _bl_dismiss=''
+            if (( _bl_refilter )); then
+              (( _bl_auto_due=EPOCHREALTIME + 0.04 ))
+            elif _bloodline_on BLOODLINE_COMPLETE && _bloodline_on BLOODLINE_TAB && [[ -z $_bl_menu_mode && -n $BUFFER && $#BUFFER -lt 2048 && $CURSOR -eq $#BUFFER &&
+                 ( $_bl_cfg[auto-suggest] == true || $_bl_cfg[auto-suggest-inline] == true ) ]]; then
+              (( _bl_auto_due=EPOCHREALTIME + 0.12 ))
+            else _bl_auto_due=0; fi
+          fi
+          _bl_cursor_move
+          _bl_last_line=$BUFFER _bl_last_pos=$CURSOR
+        fi
+        local -a preserved
+        if (( _bl_memos )); then preserved=("${(@)region_highlight:#*memo=bloodline}"); fi
+        region_highlight=()
+        _bl_highlight
+        if (( _bl_normal_mode )); then POSTDISPLAY=''; _bl_auto_due=0; fi
+        _bl_menu_highlight
+        _bl_decorate
+        if (( _bl_memos )); then
+          region_highlight=("${preserved[@]}" "${(@)region_highlight/%/ memo=bloodline}")
+        fi
+        _bl_paint_message
+        if (( _bl_fill_active && changed )); then
+          _bl_prompt_render
+          if _bloodline_on BLOODLINE_PROMPT; then zle reset-prompt; fi
+        fi
+        _bl_paint_preview
+        _bl_schedule
+        _bl_measure redraw "$started"
+      } always { _bl_redrawing=0 }
+      return 0
+    }
+
+    _bl_keymap_select() {
+      case $KEYMAP in
+        vicmd|viopp|visual)
+          _bl_normal_mode=1 _bl_auto_due=0 _bl_refilter=0
+          _bl_menu_close
+          _bl_mouse_disable
+          POSTDISPLAY='' ;;
+        *)
+          if (( _bl_normal_mode )); then
+            _bl_normal_mode=0
+            (( !_bl_mouse_paused )) && _bl_mouse_enable
+          fi ;;
+      esac
+      return 0
+    }
+    _bloodline_line_init() {
+      emulate -L zsh
+      _bl_normal_mode=0
+      _bl_active=1 _bloodline_fresh=1 _bl_has_info=0 _bl_history_pos=0 _bl_last_pos=-1
+      _bl_history_info='' _bloodline_suggestion=''
+      _bl_last_line='' _bl_last_message='' _bl_dismiss='' _bl_debug_text='' _bl_tooltip=''
+      _bl_auto_due=0 _bl_refilter=0 _bl_leader_until=0 _bl_last_activity=$EPOCHREALTIME _bl_next_idle=$EPOCHREALTIME
+      _bl_popup=0 _bl_dir_index=0 _bl_cursor_active=0 _bl_egg=0 _bl_matrix=0
+      _bloodline_pairs=() _bl_spans=()
+      POSTDISPLAY=''
+      _bloodline_start
+      _bl_log trace 'editor started'
+      if [[ $CONTEXT == cont ]]; then _bl_continuation; fi
+      _bl_terminal_begin
+      if [[ -n $_bl_tutorial || $_bl_stream == terminal ]]; then _bl_paint_message; fi
+      if [[ $_bl_cfg[send-shell-integration-codes] != none ]]; then _bl_emit $'\e]133;B\a\e]633;B\a'; fi
+      _bl_schedule
+      return 0
+    }
+    _bloodline_line_finish() {
+      emulate -L zsh
+      _bl_active=0
+      _bl_timer_close
+      _bl_menu_close
+      _bl_prompt_close
+      _bloodline_finish
+      _bl_terminal_end
+      POSTDISPLAY=''
+      _bl_final_prompt
+      _bl_log trace 'editor finished'
+      return 0
+    }
+    _bl_suspend() {
+      _bl_timer_close
+      _bl_terminal_end
+      zle -I
+    }
+    _bl_resume() {
+      _bl_terminal_begin
+      _bl_schedule
+      zle reset-prompt
+      zle redisplay
+    }
+"##

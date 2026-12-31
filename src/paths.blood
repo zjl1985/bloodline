@@ -1,0 +1,239 @@
+namespace bloodline
+
+// A pattern is matched as data. In particular a zsh glob qualifier, command
+// substitution or parameter expansion can never run while the user is editing.
+fn glob_pattern(p: str) -> bool {
+    p.contains("*") || p.contains("?") || p.contains("[") || p.contains("{") ||
+        p.contains("@(") || p.contains("!(") || p.contains("+(")
+}
+
+fn posix_test(name: str, c: u8) -> bool {
+    match name {
+        "digit" => is_digit(c),
+        "alpha" => is_alpha(c),
+        "alnum" => is_alpha(c) || is_digit(c),
+        "lower" => c >= 97u8 && c <= 122u8,
+        "upper" => c >= 65u8 && c <= 90u8,
+        "xdigit" => is_digit(c) || (std.text.ascii_lower(c) >= 97u8 && std.text.ascii_lower(c) <= 102u8),
+        "punct" => c > 32u8 && c < 127u8 && !is_alpha(c) && !is_digit(c),
+        "blank" | "space" => is_blank(c),
+        "graph" => c > 32u8 && c < 127u8,
+        "print" => c >= 32u8 && c < 127u8,
+        "cntrl" => c < 32u8 || c == 127u8,
+        _ => false,
+    }
+}
+
+fn class_test(body: str, ch: str) -> bool {
+    let neg = body.starts_with("!") || body.starts_with("^")
+    let i: u64 = if neg { 1 } else { 0 }
+    while i < body.len() {
+        if body[i..].starts_with("[:") {
+            let end = body.find_from(":]", i + 2) ?? body.len()
+            if end == body.len() { return false }
+            if posix_test(body[i + 2..end], ch.byte(0)) { return !neg }
+            i = end + 2
+        } else {
+            let j = i + std.text.decode_char(body, i).len
+            if j + 1 < body.len() && body.byte(j) == B_MINUS {
+                let k = j + 1 + std.text.decode_char(body, j + 1).len
+                if body[i..j] <= ch && ch <= body[j + 1..k] { return !neg }
+                i = k
+            } else {
+                if body[i..j] == ch { return !neg }
+                i = j
+            }
+        }
+    }
+    neg
+}
+
+fn group_parts(p: str, open: u64) -> (Vec<str>, u64) {
+    let sep = if p.byte(open) == B_LBRACE { 44u8 } else { B_PIPE }
+    let parts: Vec<str> = []
+    let start = open + 1
+    let depth: u64 = 1
+    let i = start
+    while i < p.len() {
+        let c = p.byte(i)
+        if c == B_BACKSLASH { i += 2; continue }
+        if c == B_LPAREN || c == B_LBRACE { depth += 1 }
+        if c == B_RPAREN || c == B_RBRACE { depth -= 1 }
+        if depth == 0 || (c == sep && depth == 1) {
+            parts.push(p[start..i].clone())
+            start = i + 1
+            if depth == 0 { return (parts, start) }
+        }
+        i += 1
+    }
+    ([], open)
+}
+
+fn add_offset(mut offsets: Vec<u64>, i: u64) {
+    if !offsets.contains(i) { offsets.push(i) }
+}
+
+// Return all possible end offsets. Repetition adds only new offsets, so
+// patterns with empty alternatives terminate. Cap nesting and total work too.
+fn glob_ends(p: str, name: str, start: u64, depth: u64, mut budget: u64) -> Vec<u64> {
+    if depth > 16 || budget == 0 { return [] }
+    budget -= 1
+    let current: Vec<u64> = [start]
+    let i: u64 = 0
+    while i < p.len() && !current.is_empty() {
+        let c = p.byte(i)
+        let next: Vec<u64> = []
+        let grouped = c == B_LBRACE || (i + 1 < p.len() && p.byte(i + 1) == B_LPAREN &&
+            (c == B_STAR || c == B_AT || c == B_BANG || c == B_PLUS || c == B_QUESTION))
+        if grouped {
+            let open = if c == B_LBRACE { i } else { i + 1 }
+            let (parts, end) = group_parts(p, open)
+            if parts.is_empty() { return [] }
+            let queue = current.clone()
+            let k: u64 = 0
+            while k < queue.len() {
+                let pos = queue[k]
+                if c == B_STAR || c == B_QUESTION { add_offset(mut next, pos) }
+                let deny: Vec<u64> = []
+                for part in parts {
+                    if budget == 0 { return [] }
+                    let hits = glob_ends(part, name, pos, depth + 1, mut budget)
+                    for hit in hits {
+                        if c == B_BANG { add_offset(mut deny, hit); continue }
+                        add_offset(mut next, hit)
+                        if c == B_STAR || c == B_PLUS { add_offset(mut queue, hit) }
+                    }
+                }
+                if c == B_BANG {
+                    for j in pos..name.len() + 1 {
+                        if name.is_char_boundary(j) && !deny.contains(j) { add_offset(mut next, j) }
+                    }
+                }
+                k += 1
+            }
+            i = end
+        } else if c == B_STAR {
+            let first = name.len()
+            for pos in current { if pos < first { first = pos } }
+            for pos in first..name.len() + 1 {
+                if name.is_char_boundary(pos) { next.push(pos) }
+            }
+            i += 1
+        } else {
+            let token_end = i + std.text.decode_char(p, i).len
+            let class = false
+            if c == B_LBRACKET {
+                let end = i + 1
+                while end < p.len() && p.byte(end) != B_RBRACKET {
+                    if p[end..].starts_with("[:") {
+                        end = p.find_from(":]", end + 2) ?? p.len()
+                        end += 2
+                    } else { end += std.text.decode_char(p, end).len }
+                }
+                if end < p.len() { token_end = end + 1; class = true }
+            }
+            if c == B_BACKSLASH && token_end < p.len() { i += 1; token_end += std.text.decode_char(p, i).len }
+            for pos in current {
+                if budget == 0 { return [] }
+                budget -= 1
+                if pos == name.len() { continue }
+                let j = pos + std.text.decode_char(name, pos).len
+                let ch = name[pos..j]
+                if (class && class_test(p[i + 1..token_end - 1], ch)) || (!class && (c == B_QUESTION || ch == p[i..token_end])) {
+                    next.push(j)
+                }
+            }
+            i = token_end
+        }
+        current = next
+    }
+    current
+}
+
+fn path_glob(p: str, name: str) -> bool {
+    if p.len() > 512 || name.len() > 1024 { return false }
+    let budget: u64 = 8192
+    glob_ends(p, name, 0, 0, mut budget).contains(name.len())
+}
+
+struct DirectoryQuery {
+    pub dir: str,
+    pub shown: str,
+    pub part: u64,
+    pub score: i64 = 0,
+    pub depth: u64 = 0,
+}
+
+fn path_choices(a: Args) -> Vec<Choice> needs { std.sys.Host } {
+    let q = a.value("query") ?? ""
+    if q.len() > 4096 || q.contains("\0") { return [] }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let mode = a.value("fuzzy-mode") ?? "all"
+    let root = if q.starts_with("/") { "/" } else if q.starts_with("~/") { "~/" } else { "" }
+    let base = if root == "~/" { home } else if root == "/" { "/" } else { a.value("cwd") ?? "." }
+    let parts = q[root.len()..].clone().split("/")
+    let todo: Vec<DirectoryQuery> = [DirectoryQuery { dir: base, shown: root, part: 0 }]
+    let out: Vec<Choice> = []
+    let scanned: u64 = 0
+    let i: u64 = 0
+    while i < todo.len() && i < 256 && scanned < 32768 && out.len() < 4096 {
+        let job = todo[i].clone()
+        i += 1
+        if job.part >= parts.len() || job.depth > 32 { continue }
+        let part = parts[job.part]
+        let last = job.part + 1 == parts.len()
+        let glob = glob_pattern(part)
+        let globstar = part == "**" && !a.has("no-globstar")
+        // An exact parent component wins. Only fuzzy-search parents that
+        // do not already exist, e.g. do/ws/re for Documents/workspace/README.
+        if !last && !glob {
+            let dir = if part.is_empty() { job.dir.clone() } else { std.path.join(job.dir, part) }
+            if part.is_empty() || part == "." || part == ".." || exists_path(dir) {
+                todo.push(DirectoryQuery { dir, shown: "${job.shown}$part/", part: job.part + 1, score: job.score })
+                continue
+            }
+        }
+        if globstar && !last {
+            todo.push(DirectoryQuery { dir: job.dir.clone(), shown: job.shown.clone(), part: job.part + 1, score: job.score })
+        }
+        let listing = std.sys.Fs.list(job.dir) ?? Vec.new<std.sys.DirEntry>()
+        for entry in listing {
+            scanned += 1
+            if scanned > 32768 || out.len() >= 4096 { break }
+            if entry.name.starts_with(".") && !part.starts_with(".") && !a.has("dotglob") { continue }
+            let path = std.path.join(job.dir, entry.name)
+            let link = entry.kind == .Symlink
+            let folder = if link {
+                try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind == .Dir }
+                catch { std.sys.IoError { .. } => false }
+            } else { entry.kind == .Dir }
+            if !folder && (!last || a.has("directories")) { continue }
+            let total_score = job.score
+            if glob {
+                if a.has("nocaseglob") {
+                    if !path_glob(std.text.ascii_lower_str(part), std.text.ascii_lower_str(entry.name)) { continue }
+                } else if !path_glob(part, entry.name) { continue }
+            } else {
+                let .Some(n) = choice_score(part, entry.name, mode, folder) else { continue }
+                total_score += n
+            }
+            let name = "${job.shown}${entry.name}"
+            if folder && (!last || globstar) && (!globstar || !link) && todo.len() < 512 {
+                todo.push(DirectoryQuery { dir: path.clone(), shown: "$name/", part: if globstar { job.part } else { job.part + 1 },
+                    score: total_score, depth: job.depth + 1 })
+            }
+            if !last { continue }
+            let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => continue }
+            let modified = stat.modified.ns / 1000000000
+            let kind = if folder { "dir" } else if link { "link" } else if (stat.mode & 0x49u16) != 0u16 { "executable" } else { "file" }
+            if a.has("executables") && !folder && kind != "executable" {
+                if !link { continue }
+                let target = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch { std.sys.IoError { .. } => continue }
+                if target.kind != .File || (target.mode & 0x49u16) == 0u16 { continue }
+            }
+            let word = if folder { "$name/" } else { name }
+            out.push(Choice { word, kind, modified, score: total_score })
+        }
+    }
+    out
+}

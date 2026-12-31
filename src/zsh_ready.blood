@@ -1,0 +1,126 @@
+namespace bloodline
+
+const ZSH_READY: str = r##"
+    _bl_command_candidates() {
+      local -a names
+      local sub=$_bl_words[2] action=$_bl_words[3] word item family side
+      reply=()
+      if [[ -z $sub ]]; then
+        reply=(init highlight suggest complete history prompt plugin time version help create-prompt-widget set-style set-cursor
+          key log run-tutorial editor suggestions mouse perf changelog upgrade settings --load-zsh-history --show-animations
+          --matrix-animation --set-frame-rate --set-idle-frame-rate --send-shell-integration-codes --enable-extended-key-codes
+          --enable-easter-eggs --set-delayed-startup-ms --set-newline-marker --set-resize-logic)
+        return
+      fi
+      case $_bl_previous in
+        --effect-easing|--interpolate-easing)
+          for family in linear quad cubic quart quint sine expo circ elastic back bounce; do
+            for side in in out in-out; do
+              item=$side-$family
+              [[ $family == linear ]] && item=linear
+              local -i i point
+              local REPLY
+              for i in {0..18}; do
+                _bl_ease "${item%%$'\t'*}" "$(( i / 18.0 ))"
+                point=$(( int(2+REPLY*12) ))
+                (( point < 0 )) && point=0
+                (( point > 16 )) && point=16
+                item+=$'\t'"${(l:point::·:):-}●${(l:16-point::·:):-}"
+              done
+              reply+=("$item")
+              [[ $family == linear ]] && break
+            done
+          done
+          return ;;
+        --backend) if [[ $sub == history ]]; then reply=(zsh jsonl); else reply=(terminal bloodline); fi; return ;;
+        --*)
+          word=${_bl_previous#--}
+          case $_bl_types[$word] in
+            bool) reply=(true false); return ;;
+            *' '*) reply=(${=_bl_types[$word]}); return ;;
+          esac ;;
+      esac
+      case $sub in
+        init) reply=(zsh) ;;
+        complete) reply=(generate list paths hosts users git rank --query --engine --strategy --fuzzy-mode --cache-dir --stdin) ;;
+        history) reply=(import list --backend --jsonl-path --entries --histfile --query --limit) ;;
+        prompt) reply=(left right both --cwd --duration-ms --status) ;;
+        plugin) reply=(init list source lock update info add remove --github --git --gist --remote --hook --local --inline --profile --apply --use --tag --branch --rev) ;;
+        mouse) reply=(--mode --change-shape --debug) ;;
+        key)
+          if [[ -z $action ]]; then reply=(bind list remap --debug --clear-defaults)
+          elif [[ $action == bind && $#_bl_words -ge 4 ]]; then
+            if [[ $_bl_query == *=* ]]; then
+              local prefix=${_bl_query%=*}=
+              [[ ${_bl_query#*=} == *+* ]] && prefix=${_bl_query%+*}+
+              reply=("${(@)_bl_action_names/#/$prefix}")
+            else
+              local prefix=''
+              [[ $_bl_query == *+* ]] && prefix=${_bl_query%+*}+
+              reply=("${(@)${(@)_bl_context_names/#/$prefix}/%/=}")
+            fi
+          else reply=(${(k)_bl_named_codes} Ctrl+g Ctrl+x Alt+g 'Ctrl+Shift+Left' 'Super+z'); fi ;;
+        editor) reply=(--show-inline-history --show-inline-history-metadata --inline-history-prefer --inline-history-prefer-window --auto-close-chars --select-with-mouse) ;;
+        suggestions)
+          case $action in
+            set-fuzzy-mode) reply=(all none folder-prefixes) ;;
+            flycomp) reply=(--enabled --output-dir --blacklist --strategy --sandbox --no-sandbox --engine --timeout-ms --recurse-limit) ;;
+            *) reply=(set-fuzzy-mode flycomp --auto-suggest --auto-suggest-inline --inline-preview --git-ref-mtime --sort-order --num-suggestion-rows) ;;
+          esac ;;
+        set-style) reply=(--default-theme "${(@)_bl_style_names/%/=}") ;;
+        set-cursor) reply=(--backend --style --interpolate --interpolate-easing --effect --effect-speed --effect-easing) ;;
+        settings) reply=(--all) ;;
+        log) reply=(set-level stream copy dump --last error warn info debug trace) ;;
+        perf) reply=(start stop dump) ;;
+        create-prompt-widget)
+          if [[ -z $action ]]; then reply=(animation custom mouse-mode copy-buffer last-command-duration leader-mode)
+          else reply=(--name --fps --command --placeholder --block --ping-pong); fi ;;
+        time) reply=(--format) ;;
+        version) reply=(--copy) ;;
+      esac
+    }
+    # Keep the original widget names usable from other plugins and bindkey.
+    _bloodline_accept() { _bl_accept inlineSuggestionAccept || zle .forward-char }
+    _bloodline_accept_word() { _bl_accept inlineSuggestionAcceptOneWord || zle .forward-word }
+    _bloodline_history() { _bl_history_picker normal }
+    _bloodline_move() {
+      local op=moveLeftOneWordPart
+      [[ $KEYS == *C ]] && op=moveRightOneWordPart
+      [[ $KEYS == *';4'[CD] ]] && op+=ExtendSelection
+      _bl_move "$op"
+    }
+    _bloodline_select() {
+      if [[ $KEYS == *D ]]; then _bl_move moveLeftExtendSelection; else _bl_move moveRightExtendSelection; fi
+    }
+    _bloodline_backspace() { _bl_delete deleteLeft }
+    if _bloodline_on BLOODLINE_SUGGEST; then
+      zle -N bloodline-accept _bloodline_accept
+      zle -N bloodline-accept-word _bloodline_accept_word
+    fi
+    if _bloodline_on BLOODLINE_PAIRS; then
+      zle -N bloodline-pair _bloodline_pair
+      zle -N bloodline-backspace _bloodline_backspace
+    fi
+    if _bloodline_on BLOODLINE_HISTORY; then zle -N bloodline-history _bloodline_history; fi
+    if _bloodline_on BLOODLINE_MOVEMENT; then zle -N bloodline-move _bloodline_move; fi
+    if _bloodline_on BLOODLINE_SELECTION; then zle -N bloodline-select _bloodline_select; fi
+    _bl_setup_keys
+    _bl_mouse_keys
+    if _bloodline_on BLOODLINE_COMMAND; then
+      function bloodline { _bl_command "$@" }
+    fi
+    if [[ $_bl_cfg[backend] == jsonl ]]; then _bl_session_init; fi
+    add-zle-hook-widget line-init _bloodline_line_init
+    add-zle-hook-widget line-pre-redraw _bloodline_redraw
+    add-zle-hook-widget line-finish _bloodline_line_finish
+    if (( _bl_vi )); then add-zle-hook-widget keymap-select _bl_keymap_select; fi
+    add-zsh-hook preexec _bl_preexec
+    add-zsh-hook precmd _bl_precmd
+    typeset -g _bloodline_loaded=1
+    _bl_log info 'editor initialized'
+  }
+
+  _bloodline_init
+  unfunction _bloodline_init
+fi
+"##

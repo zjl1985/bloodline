@@ -23,7 +23,7 @@ dir = "zsh"
 
 const WARNINGS: str = r#"shell = "bash"
 [plugins.a]
-remote = "https://x/y.zsh"
+remote = "file:///x/y.zsh"
 [plugins.b]
 github = "o/r"
 git = "https://x/y.git"
@@ -68,12 +68,12 @@ test "config warnings" {
     let c = parse_config(WARNINGS)?
     assert c.shell == "bash"
     assert c.plugins.len() == 5
-    assert c.plugins[0].source == .Invalid { reason: "remote sources are not supported" }
+    assert c.plugins[0].source == .Invalid { reason: "remote must be an HTTP(S) URL" }
     assert c.plugins[1].source == .Invalid { reason: "more than one source" }
     assert c.plugins[3].source == .Invalid { reason: "github must be owner/repo" }
     assert c.warnings.len() == 8
     assert c.warnings[0].contains("not supported")
-    assert c.warnings[1].contains("remote sources")
+    assert c.warnings[1].contains("remote must be")
     assert c.warnings[2].contains("more than one source")
     assert c.warnings[3].contains("hooks")
     assert c.warnings[4].contains("unexpected type")

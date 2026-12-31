@@ -1,0 +1,295 @@
+namespace bloodline
+
+const HELP_COMPLETE: str = r#"usage: bloodline complete generate NAME [SUBCOMMAND ...] [--stdin] [--engine auto|builtin|flycomp]
+       bloodline complete list NAME [SUBCOMMAND ...] [--previous OPTION]
+       bloodline complete paths|git|rank|hosts|users [--query WORD] [--limit N] [--words|--records]
+
+generate writes a JSON completion cache, never a shell script. With --stdin
+it parses supplied help text (or Flycomp JSON with --engine flycomp) without
+executing anything. Otherwise it may run NAME --help. Only use it with a
+command you trust. --strategy man-page only reads a manual.
+  --strategy man-page|run-help|man-page-or-run-help|man-page-then-run-help
+  --timeout-ms N    cap a helper invocation (default 3000)
+  --recurse-limit N depth for Flycomp
+  --cache-dir DIR   default: $XDG_CACHE_HOME/bloodline/completions
+  --fuzzy-mode all|folder-prefixes|none   --sort-order mtime|alphabetical
+  --directories --executables --dotglob --nocaseglob --no-globstar --cwd DIR
+rank reads one candidate per line, optionally followed by tab-separated
+description frames. git lists branches, tags and stashes (--no-mtime).
+"#
+
+fn program_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 || s.starts_with("-") || s.starts_with(".") { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !is_name(c) && c != B_MINUS && c != B_PLUS && c != DOT { return false }
+    }
+    true
+}
+
+fn cache_path(a: Args, program: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let base = std.sys.Env.var("XDG_CACHE_HOME") ?? std.path.join(home, ".cache")
+    let dir = a.value("cache-dir") ?? std.sys.Env.var("BLOODLINE_COMPLETION_DIR") ?? std.path.join(base, "bloodline/completions")
+    std.path.join(expand_tilde(dir, home), "$program.json")
+}
+
+fn option_end(s: str) -> u64 {
+    if !s.starts_with("-") { return 0 }
+    let begin: u64 = if s.starts_with("--") { 2 } else { 1 }
+    let i = begin
+    while i < s.len() && (is_name(s.byte(i)) || s.byte(i) == B_MINUS || s.byte(i) == DOT) { i += 1 }
+    if begin == i { 0 } else { i }
+}
+
+fn choice_values(line: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let lower = std.text.ascii_lower_str(line)
+    let pos = lower.find("possible values:") ?? line.len()
+    let from = if pos < line.len() { pos + 16 } else { (line.find("{") ?? line.len()) + 1 }
+    if from >= line.len() { return names }
+    let close = if pos < line.len() { "]" } else { "}" }
+    let end = line.find_from(close, from) ?? line.len()
+    for raw in line[from..end].clone().replace("|", ",").split(",") {
+        let word = raw.trim()
+        if program_name(word) { names.push(word.clone()) }
+    }
+    names
+}
+
+fn scope_child(scope: str, part: str) -> str {
+    if scope.is_empty() { return part.clone() }
+    "$scope $part"
+}
+
+// Parse option declarations at the start of a line, never option mentions
+// in prose. Man pages sometimes put the description on the next line.
+fn help_choices(text: str, scope: str) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    let commands = false
+    let pending: u64 = 0
+    for raw in text.lines() {
+        if out.len() >= 4096 { break }
+        if raw.len() > 8192 { continue }
+        let line = clean_description(raw, false).replace("\t", "  ").trim()
+        if line.is_empty() { pending = out.len(); continue }
+        let lower = std.text.ascii_lower_str(line)
+        if !line.starts_with("-") && (line.ends_with(":") || line == "OPTIONS" || line == "COMMANDS") {
+            commands = lower.contains("commands") || lower == "subcommands:"
+            pending = out.len()
+            continue
+        }
+        if !line.starts_with("-") {
+            if commands && (raw.starts_with(" ") || raw.starts_with("\t")) {
+                let fields = std.text.split_whitespace(line)
+                if !fields.is_empty() && program_name(fields[0]) {
+                    let description = line[fields[0].len()..].clone().trim()
+                    out.push(Choice { word: fields[0].clone(), kind: "command", scope: scope.clone(), description })
+                }
+            } else if pending < out.len() {
+                for j in pending..out.len() {
+                    if out[j].description.is_empty() { out[j].description = line.clone() }
+                }
+            }
+            pending = out.len()
+            continue
+        }
+        commands = false
+        let opts: Vec<str> = []
+        let tail = line.clone()
+        while !tail.is_empty() && opts.len() < 16 {
+            let n = option_end(tail)
+            if n == 0 { break }
+            opts.push(tail[..n].clone())
+            tail = tail[n..].clone()
+            if tail.starts_with("=") || tail.starts_with("[") {
+                let k = index_of(tail, B_SPACE)
+                tail = tail[k..].clone()
+            }
+            if tail.starts_with(",") || tail.starts_with("|") { tail = tail[1..].clone() }
+            let separated = tail.starts_with("  ")
+            tail = tail.trim()
+            if separated || !tail.starts_with("-") { break }
+        }
+        if opts.is_empty() { continue }
+        if tail.starts_with("<") || tail.starts_with("{") || tail.starts_with("[") {
+            let end = index_of(tail, B_SPACE)
+            tail = tail[end..].clone().trim()
+        }
+        pending = out.len()
+        let values = choice_values(line)
+        for opt in opts {
+            out.push(Choice { word: opt.clone(), kind: "option", scope: scope.clone(), description: tail.clone() })
+        }
+        for opt in opts {
+            for value in values {
+                out.push(Choice { word: value.clone(), kind: "value", scope: scope_child(scope, opt) })
+            }
+        }
+    }
+    out
+}
+
+fn flycomp_choices(node: std.json.Cursor, scope: str, depth: u64, mut out: Vec<Choice>) fails { std.json.Bad } {
+    if depth > 12 || out.len() >= 4096 { return }
+    if node.opt_field("args")? is .Some(args_view) {
+        let args = args_view
+        while args.next_elem()? is .Some(arg) {
+            let description = arg.opt_str("description")? ?? ""
+            for field in ["short", "long"] {
+                let word = arg.opt_str(field)? ?? ""
+                if option_end(word) == 0 { continue }
+                out.push(Choice { word: word.clone(), kind: "option", scope: scope.clone(), description: description.clone() })
+                if arg.opt_field("value_enum")? is .Some(values_view) {
+                    let values = values_view
+                    while values.next_elem()? is .Some(v) {
+                        let value = v.as_str() ?? ""
+                        if !value.is_empty() { out.push(Choice { word: value, kind: "value", scope: scope_child(scope, word) }) }
+                    }
+                }
+            }
+        }
+    }
+    if node.opt_field("subcommands")? is .Some(children_view) {
+        let children = children_view
+        while children.next_elem()? is .Some(child) {
+            let name = child.str_or("name", "")?
+            if !program_name(name) { continue }
+            out.push(Choice { word: name.clone(), kind: "command", scope: scope.clone(), description: child.opt_str("description")? ?? "" })
+            flycomp_choices(child, scope_child(scope, name), depth + 1, mut out)?
+        }
+    }
+}
+
+fn flycomp_json(text: str, scope: str) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    try {
+        let root = std.json.Cursor.new(text)
+        let command = root.field("command")?
+        flycomp_choices(command, scope, 0, mut out)?
+    } catch { std.json.Bad { .. } => return [] }
+    out
+}
+
+const CACHE_CAP: u64 = 2097152
+
+fn cached_choices(path: str) -> Vec<Choice> needs { std.sys.Fs } {
+    try {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, CACHE_CAP)?
+        std.json.decode<Vec<Choice>>(raw.to_str()?)?
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => [] }
+}
+
+fn capture_help(program: str, args: [str], ms: u64, stderr: bool) -> str needs { std.sys.Host } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, std.num.clamp(ms, 10, 60000) * 1000000)
+    let data = try { std.sys.run_bytes(cmd, STDIN_CAP)? } catch { std.sys.IoError { .. } => return "" }
+    if data.timed_out || data.truncated { return "" }
+    let text = std.text.from_utf8_lossy(data.stdout)
+    if stderr && !data.stderr.is_empty() {
+        text.push("\n")
+        text.push(std.text.from_utf8_lossy(data.stderr))
+    }
+    if !text.contains("\x08") { return text }
+    // Drop overstrikes from formatted manual pages.
+    let out = ""
+    for c in text.chars() {
+        if c == 8u32 {
+            if !out.is_empty() { out = out[..out.floor_char_boundary(out.len() - 1)].clone() }
+        } else { push_scalar(mut out, c) }
+    }
+    out
+}
+
+fn generate_choices(a: Args, program: str, scope: str, path: str) -> u8 needs { std.sys.Host } {
+    let engine = a.value("engine") ?? "auto"
+    let strategy = a.value("strategy") ?? "man-page-or-run-help"
+    if engine != "auto" && engine != "builtin" && engine != "flycomp" { return die("complete: invalid synthesis engine") }
+    if strategy != "man-page" && strategy != "run-help" && strategy != "man-page-or-run-help" && strategy != "man-page-then-run-help" {
+        return die("complete: invalid synthesis strategy")
+    }
+    let timeout = parse_count(a.value("timeout-ms") ?? "3000")
+    let subs = a.rest.slice(2, a.rest.len())
+    for sub in subs {
+        if !program_name(sub) { return die("complete: invalid subcommand") }
+    }
+    let results: Vec<Choice> = []
+    if a.has("stdin") {
+        let text = std.text.from_utf8_lossy(read_stdin().view_of())
+        results = if engine == "flycomp" { flycomp_json(text, scope) } else { help_choices(text, scope) }
+    } else {
+        if engine != "builtin" && subs.is_empty() && in_path("flycomp") {
+            let depth = std.num.min(parse_count(a.value("recurse-limit") ?? "3"), 8)
+            let flags: Vec<str> = [program.clone(), "--output", "json", "--strategy", strategy.clone(), "--recurse-limit", "$depth", "--timeout-ms", "$timeout"]
+            if a.has("no-sandbox") { flags.push("--no-sandbox") }
+            if a.has("sandbox") { flags.push("--sandbox") }
+            let src = capture_help("flycomp", flags, timeout, false)
+            results = flycomp_json(src, scope)
+        }
+        if results.is_empty() && a.has("sandbox") { return die("complete: --sandbox needs Flycomp with sandbox support") }
+        if results.is_empty() && engine != "flycomp" {
+            if strategy != "run-help" {
+                let manual = if subs.is_empty() { program.clone() } else { "$program-${std.text.join(subs, "-")}" }
+                let text = capture_help("man", [manual], timeout, false)
+                results = help_choices(text, scope)
+            }
+            if strategy != "man-page" && (results.is_empty() || strategy == "man-page-then-run-help") {
+                let args = subs
+                args.push("--help")
+                let text = capture_help(program, args, timeout, true)
+                results.append_move(move help_choices(text, scope))
+            }
+        }
+    }
+    if results.is_empty() { return die("complete: no options or subcommands found for $program $scope") }
+    let n = results.len()
+    let old = cached_choices(path)
+    for row in old {
+        if row.scope == scope || row.scope.starts_with("$scope -") || (scope.is_empty() && row.scope.starts_with("-")) { continue }
+        results.push(row.clone())
+    }
+    let encoded = std.json.encode(results)
+    if encoded.len() > CACHE_CAP { return die("complete: generated cache exceeds 2 MiB") }
+    if !ensure_dir(path) || !write_file(path, encoded) { return 1 }
+    print("saved $n choices for $program in $path\n")
+    0
+}
+
+fn choices_in_scope(rows: [Choice], scope: str, previous: str) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    let target = scope_child(scope, previous)
+    if !previous.is_empty() {
+        for row in rows {
+            if row.kind == "value" && (row.scope == target || row.scope == previous) { out.push(row.clone()) }
+        }
+        if !out.is_empty() { return out }
+    }
+    for row in rows {
+        if row.kind == "value" { continue }
+        if row.scope == scope || (row.scope.is_empty() && row.kind == "option") { out.push(row.clone()) }
+    }
+    out
+}
+
+fn cmd_complete(a: Args) -> u8 needs { std.sys.Host } {
+    if a.has("help") || a.rest.is_empty() { print(HELP_COMPLETE); return 0 }
+    let mode = a.value("fuzzy-mode") ?? "all"
+    if mode != "all" && mode != "none" && mode != "folder-prefixes" { return die("complete: invalid fuzzy mode") }
+    match a.rest[0] {
+        "paths" => emit_choices(move path_choices(a), a),
+        "hosts" | "users" => emit_choices(move shell_choices(a, a.rest[0] == "users"), a),
+        "git" => emit_choices(move git_choices(a), a),
+        "rank" => emit_choices(move choices_from_input(std.text.from_utf8_lossy(read_stdin().view_of())), a),
+        "generate" | "list" => {
+            if a.rest.len() < 2 || !program_name(a.rest[1]) { return die("complete: expected a command name, without a path") }
+            let program = a.rest[1]
+            let path = cache_path(a, program)
+            let scope = std.text.join(a.rest.slice(2, a.rest.len()), " ")
+            if a.rest[0] == "generate" { return generate_choices(a, program, scope, path) }
+            let rows = cached_choices(path)
+            emit_choices(move choices_in_scope(rows, scope, a.value("previous") ?? ""), a)
+        }
+        _ => die("complete: expected generate, list, paths, hosts, users, git or rank"),
+    }
+}

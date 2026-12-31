@@ -1,0 +1,129 @@
+namespace bloodline
+
+const ZSH_WIDGETS: str = r##"
+    typeset -gA _bl_widgets _bl_a _bl_b _bl_fps _bl_ping _bl_block _bl_widget_result _bl_widget_fds _bl_frames
+    typeset -gi _bl_has_animation=0
+    _bl_widget_add() {
+      emulate -L zsh
+      setopt extendedglob
+      local kind=$1 name='' fps=10 ping=0 command_text='' block=0 placeholder=prev
+      local -a values
+      shift
+      while (( $# )); do
+        case $1 in
+          --name|--fps|--command|--placeholder)
+            (( $# > 1 )) || { _bl_error "missing value for $1"; return 2; }
+            case $1 in
+              --name) name=$2 ;; --fps) fps=$2 ;; --command) command_text=$2 ;; --placeholder) placeholder=$2 ;;
+            esac
+            shift 2 ;;
+          --block)
+            block=-1
+            if [[ $2 == <-> ]]; then block=$2; shift; fi
+            shift ;;
+          --ping-pong) ping=1; shift ;;
+          --) shift; values+=("$@"); break ;;
+          *) values+=("$1"); shift ;;
+        esac
+      done
+      if [[ -z $name && $kind != (animation|custom) ]]; then name="BLOODLINE_${(U)kind//-/_}"; fi
+      [[ $name == [a-zA-Z_][a-zA-Z0-9_-]# ]] || { _bl_error 'expected --name IDENTIFIER'; return 2; }
+      case $kind in
+        animation)
+          (( $#values )) && [[ $fps == (<->|<->.<->|.<->) ]] && (( fps > 0 && fps <= 120 )) ||
+            { _bl_error 'animation requires frames and 0 < fps <= 120'; return 2; }
+          _bl_frames[$name]="${(pj:\0:)values}" _bl_fps[$name]=$fps _bl_ping[$name]=$ping ;;
+        custom)
+          [[ -n $command_text && $placeholder == (prev|<0-4096>) && $block == (-1|<0-2147483647>) ]] ||
+            { _bl_error 'expected --command COMMAND [--block [MS]] [--placeholder prev|N]'; return 2; }
+          _bl_a[$name]=$command_text _bl_b[$name]=$placeholder _bl_block[$name]=$block ;;
+        mouse-mode|leader-mode)
+          (( $#values == 2 )) || { _bl_error "$kind expects active and inactive text"; return 2; }
+          _bl_a[$name]=$values[1] _bl_b[$name]=$values[2] ;;
+        copy-buffer)
+          (( $#values == 1 )) || { _bl_error 'copy-buffer expects a label'; return 2; }
+          _bl_a[$name]=$values[1] ;;
+        last-command-duration) ;;
+        *) _bl_error "unknown widget $kind"; return 2 ;;
+      esac
+      _bl_widgets[$name]=$kind
+      return 0
+    }
+    _bl_duration() {
+      local -i ms=$1 s=$(( $1 / 1000 ))
+      if (( ms < 1000 )); then REPLY="${ms}ms"
+      elif (( s < 60 )); then printf -v REPLY '%.1fs' "$(( ms/1000.0 ))"
+      elif (( s < 3600 )); then printf -v REPLY '%dm%02ds' "$(( s/60 ))" "$(( s%60 ))"
+      elif (( s < 86400 )); then printf -v REPLY '%dh%02dm%02ds' "$(( s/3600 ))" "$(( (s/60)%60 ))" "$(( s%60 ))"
+      else printf -v REPLY '%dd%02dh%02dm' "$(( s/86400 ))" "$(( (s/3600)%24 ))" "$(( (s/60)%60 ))"; fi
+    }
+    _bl_widget_value() {
+      local name=$1
+      local -a frames
+      local -i frame=1 total span
+      case $_bl_widgets[$name] in
+        custom) REPLY=$_bl_widget_result[$name] ;;
+        animation)
+          frames=("${(@0)_bl_frames[$name]}")
+          total=$#frames
+          if [[ $_bl_cfg[show-animations] == true && $total -gt 1 ]]; then
+            _bl_has_animation=1
+            span=$total
+            (( _bl_ping[$name] )) && span=$(( 2*total - 2 ))
+            frame=$(( int((EPOCHREALTIME - _bl_epoch)*_bl_fps[$name]) % span + 1 ))
+            (( frame > total )) && frame=$(( 2*total-frame ))
+          fi
+          REPLY=$frames[frame] ;;
+        mouse-mode) if (( _bl_mouse )); then REPLY=$_bl_a[$name]; else REPLY=$_bl_b[$name]; fi ;;
+        leader-mode) if (( EPOCHREALTIME < _bl_leader_until )); then REPLY=$_bl_a[$name]; else REPLY=$_bl_b[$name]; fi ;;
+        copy-buffer) REPLY=$_bl_a[$name] ;;
+        last-command-duration) _bl_duration "$_bl_last_ms" ;;
+      esac
+    }
+    _bl_widget_ready() {
+      local name=$_bl_widget_fds[$1] REPLY
+      [[ -n $name ]] || return 0
+      _bl_read_fd "$1" 16384 || return 0
+      unset "_bl_widget_fds[$1]"
+      _bl_widget_result[$name]=${REPLY%$'\n'}
+      if (( _bl_active )); then
+        _bl_prompt_render; zle reset-prompt
+        if [[ -n $_bl_last_message || -n $POSTDISPLAY ]]; then _bloodline_redraw; fi
+      fi
+      return 0
+    }
+    zle -N bloodline-widget-ready _bl_widget_ready
+    _bl_widgets_begin() {
+      local name fd block text
+      local -F 6 until_at
+      local -i delay
+      for name in ${(k)_bl_widgets}; do
+        [[ $_bl_widgets[$name] == custom ]] || continue
+        text=$_bl_a[$name]
+        block=$_bl_block[$name]
+        if [[ $_bl_b[$name] != prev ]]; then _bl_widget_result[$name]=${(l:_bl_b[$name]:: :):-}; fi
+        # Only registered configuration is evaluated. Widget output is inserted
+        # into the prompt by indirection, never passed to eval.
+        exec {fd}< <(eval "$text" </dev/null 2>/dev/null)
+        _bl_widget_fds[$fd]=$name
+        zle -F -w "$fd" bloodline-widget-ready
+        if (( block != 0 )); then
+          (( until_at=EPOCHREALTIME + block/1000.0 ))
+          while [[ -n $_bl_widget_fds[$fd] ]]; do
+            if (( block < 0 )); then zselect -r "$fd" || break
+            else
+              delay=$(( int(ceil((until_at-EPOCHREALTIME)*100)) ))
+              (( delay > 0 )) && zselect -t "$delay" -r "$fd" || break
+            fi
+            _bl_widget_ready "$fd"
+          done
+        fi
+      done
+      return 0
+    }
+    _bl_widgets_close() {
+      local fd
+      for fd in ${(k)_bl_widget_fds}; do _bl_close_fd "$fd"; done
+      _bl_widget_fds=()
+    }
+"##

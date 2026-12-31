@@ -1,0 +1,347 @@
+namespace bloodline
+
+const ZSH_ACTIONS: str = r##"
+    _bl_distance() {
+      # Compute character counts in either direction. 'part' makes a slash its
+      # own stop. 'strict' does the same for punctuation. 'far' crosses the
+      # separator together with the next run of word characters.
+      local s=$1 mode=$2 char first kind
+      local -i direction=$3 i=0 pos
+      while (( i < $#s )); do
+        if (( direction < 0 )); then pos=$(( $#s-i )); else pos=$(( i+1 )); fi
+        char=$s[pos]
+        if [[ $char == [[:space:]] ]]; then kind=ws
+        elif [[ $mode == part && $char == / || $mode == (strict|far) && $char == [[:punct:]] ]]; then kind=sep
+        else kind=word; fi
+        if (( i == 0 )); then first=$kind
+        elif [[ $kind != "$first" ]]; then
+          if [[ $first == ws && $mode == word || $first != word && $mode == far && $kind == word ]]; then
+            first=$kind
+          else break; fi
+        elif [[ $first == sep && $mode != far ]]; then break; fi
+        (( ++i ))
+      done
+      REPLY=$i
+    }
+    _bl_move() {
+      local op=${1%ExtendSelection} mode=word REPLY text
+      local -i direction=1
+      if [[ $1 == *ExtendSelection ]]; then
+        if (( ! REGION_ACTIVE )); then MARK=$CURSOR; REGION_ACTIVE=1; fi
+      else REGION_ACTIVE=0; fi
+      [[ $op == *Left* ]] && direction=-1
+      case $op in
+        moveLeft) (( CURSOR > 0 )) && (( CURSOR-- )) ;;
+        moveRight) (( CURSOR < $#BUFFER )) && (( CURSOR++ )) ;;
+        moveLineUp) zle .up-line ;;
+        moveLineDown) zle .down-line ;;
+        moveLeftStartOfLine) zle .beginning-of-line ;;
+        moveRightEndOfLine) zle .end-of-line ;;
+        *)
+          case $op in *PartStrict) mode=strict ;; *PartFarSide) mode=far ;; *WordPart) mode=part ;; esac
+          if (( direction < 0 )); then text=$LBUFFER; else text=$RBUFFER; fi
+          _bl_distance "$text" "$mode" "$direction"
+          (( CURSOR += direction*REPLY )) ;;
+      esac
+      return 0
+    }
+    _bl_delete() {
+      if (( REGION_ACTIVE )); then zle .kill-region; REGION_ACTIVE=0; return; fi
+      case $1 in
+        deleteLeft) if (( $+functions[_bloodline_pair] )); then _bloodline_pair backspace; else zle .backward-delete-char; fi ;;
+        deleteRight) zle .delete-char ;;
+        deleteLeftUntilStartOfLine) zle .backward-kill-line ;;
+        deleteRightUntilEndOfLine) zle .kill-line ;;
+        *)
+          local -i origin=$CURSOR
+          local mode=${1/delete/move}
+          [[ $mode == *Part ]] && mode+=FarSide
+          _bl_move "$mode"
+          if (( CURSOR != origin )); then MARK=$origin; REGION_ACTIVE=1; zle .kill-region; REGION_ACTIVE=0; fi ;;
+      esac
+      return 0
+    }
+    _bl_accept() {
+      local tail=$POSTDISPLAY REPLY
+      if (( _bl_cursor_hidden )) && [[ $tail == " " && -z $_bloodline_suggestion && -z $_bl_auto_tail ]]; then return 1; fi
+      if (( _bl_selected )); then _bl_menu_accept; return; fi
+      [[ -n $tail && $CURSOR == $#BUFFER ]] || return 1
+      case $1 in
+        inlineSuggestionAcceptOneWord) _bl_distance "$tail" word 1; tail=$tail[1,REPLY] ;;
+        inlineSuggestionAcceptOneWordPart) _bl_distance "$tail" far 1; tail=$tail[1,REPLY] ;;
+      esac
+      _bl_menu_close
+      LBUFFER+=$tail
+      POSTDISPLAY=''
+      [[ $_bl_tutorial == 2 ]] && _bl_tutorial=3
+      return 0
+    }
+    _bl_target() {
+      if (( REGION_ACTIVE && CURSOR != MARK )); then
+        local -i lo=$(( CURSOR < MARK ? CURSOR : MARK )) hi=$(( CURSOR > MARK ? CURSOR : MARK ))
+        REPLY=$BUFFER[lo+1,hi]
+      else REPLY=$BUFFER; fi
+    }
+    _bl_copy() {
+      local encoded
+      [[ -n $1 ]] || return 0
+      CUTBUFFER=$1
+      encoded=$(print -rn -- "$1" | command base64) || return 1
+      print -rn -- $'\e]52;c;'"${encoded//$'\n'/}"$'\a' > /dev/tty
+    }
+    _bl_paste() {
+      local value
+      if (( $+commands[pbpaste] )); then value=$(command pbpaste)
+      elif (( $+commands[wl-paste] )); then value=$(command wl-paste --no-newline)
+      elif (( $+commands[xclip] )); then value=$(command xclip -selection clipboard -o)
+      else value=$CUTBUFFER; fi
+      if [[ -n $value ]]; then
+        (( REGION_ACTIVE )) && zle .kill-region
+        LBUFFER+=$value
+        REGION_ACTIVE=0
+      fi
+    }
+    _bl_external() {
+      local READLINE_LINE=$BUFFER READLINE_POINT=$CURSOR READLINE_MARK=$CURSOR
+      (( REGION_ACTIVE )) && READLINE_MARK=$MARK
+      local original=$BUFFER
+      _bl_suspend
+      {
+        # The payload is the trusted command registered in .zshrc. Buffer
+        # contents are passed through variables only. Allow a direct ZLE widget.
+        if [[ -n $widgets[$1] ]]; then zle "$1"
+        else eval "$1" </dev/tty; fi
+        if [[ $READLINE_LINE != "$original" || $BUFFER == "$original" ]]; then
+          BUFFER=$READLINE_LINE
+          [[ $READLINE_POINT == <-> ]] && CURSOR=$(( READLINE_POINT > $#BUFFER ? $#BUFFER : READLINE_POINT ))
+          [[ $READLINE_MARK == <-> ]] && MARK=$(( READLINE_MARK > $#BUFFER ? $#BUFFER : READLINE_MARK ))
+          (( REGION_ACTIVE = (MARK != CURSOR) ))
+        fi
+      } always { _bl_resume }
+    }
+    _bl_escape() {
+      if (( _bl_vi && ! _bl_menu_trigger && ! _bl_dir_index && ! _bl_popup )); then
+        _bl_menu_close
+        POSTDISPLAY=''
+        zle .vi-cmd-mode
+        return
+      fi
+      if (( _bl_refilter )); then _bl_refilter=0; _bl_dismiss=$BUFFER; _bl_menu_close; return 0; fi
+      if (( _bl_dir_index )); then _bl_dir_index=0; _bl_prompt_render; zle reset-prompt
+      elif (( _bl_popup )); then _bl_popup=0
+      elif [[ -n $_bl_menu_mode || -n $POSTDISPLAY || -n $_bl_tooltip ]] || (( REGION_ACTIVE )); then
+        _bl_menu_close
+        REGION_ACTIVE=0
+        POSTDISPLAY=''
+        _bl_tooltip=''
+        _bl_dismiss=$BUFFER
+      elif (( EPOCHREALTIME < _bl_leader_until )); then _bl_leader_until=0; _bl_prompt_render; zle reset-prompt
+      elif [[ -n $_bl_tutorial ]]; then _bl_tutorial=''
+      elif [[ $KEYMAP == viins ]]; then zle .vi-cmd-mode
+      else _bl_toggle_mouse; fi
+      return 0
+    }
+    _bl_insert_char() {
+      if (( _bl_menu_trigger )) && [[ $_bl_menu_mode == (menu|waiting|empty) && $KEYS != [[:space:]] ]]; then
+        _bl_refilter=1
+      elif [[ $KEYS == [[:space:]] ]]; then _bl_refilter=0; fi
+      _bl_unpreview
+      if (( REGION_ACTIVE )); then zle .kill-region; REGION_ACTIVE=0; fi
+      zle bloodline-original-insert
+    }
+
+    _bl_action() {
+      local op=${1%%\(*} payload=${1#*\(} REPLY
+      payload=${payload%\)}
+      case $op in
+        tabCompletion*|flycomp*|inlineSuggestion*|escapeToNormalMode|runTabCompletion|runFlycomp|nothing|insertChar) ;;
+        deleteLeft)
+          if (( _bl_menu_trigger )) && [[ $_bl_menu_mode == (menu|waiting|empty) ]]; then _bl_refilter=1; fi
+          _bl_menu_close ;;
+        *) [[ -n $_bl_menu_mode ]] && _bl_menu_close ;;
+      esac
+      case $op in
+        move*) _bl_move "$op" ;;
+        delete*) _bl_delete "$op" ;;
+        inlineSuggestionDismiss) _bl_dismiss=$BUFFER; POSTDISPLAY=''; _bl_menu_close ;;
+        inlineSuggestion*) _bl_accept "$op" ;;
+        tabCompletionNextSuggestion|tabCompletionMoveRight) _bl_menu_step 1 ;;
+        tabCompletionPrevSuggestion|tabCompletionMoveLeft) _bl_menu_step -1 ;;
+        tabCompletionMoveUp) _bl_menu_step "$(( -_bl_cols ))" ;;
+        tabCompletionMoveDown) _bl_menu_step "$_bl_cols" ;;
+        tabCompletionMovePageUp) _bl_menu_step "$(( -_bl_cols * _bl_cfg[num-suggestion-rows] ))" ;;
+        tabCompletionMovePageDown) _bl_menu_step "$(( _bl_cols * _bl_cfg[num-suggestion-rows] ))" ;;
+        tabCompletionAcceptEntry) _bl_menu_accept ;;
+        tabCompletionAcceptAll) _bl_menu_accept all ;;
+        tabCompletionPromote) _bl_menu_trigger=1; _bl_menu_mode=menu; _bl_menu_step 1 ;;
+        runTabCompletion) _bl_tab ;;
+        runFlycomp) _bl_ask_generate ;;
+        flycompAskToggleChoice|flycompAskNextChoice) (( _bl_answer = _bl_answer%3 + 1 )) ;;
+        flycompAskPrevChoice) (( _bl_answer = (_bl_answer+1)%3 + 1 )) ;;
+        flycompAskAcceptChoice) _bl_generate ;;
+        confirmSynthesis) _bl_answer=1; _bl_generate ;;
+        declineSynthesis) _bl_answer=2; _bl_generate ;;
+        blockSynthesis) _bl_answer=3; _bl_generate ;;
+        toggleMouse) _bl_toggle_mouse ;;
+        tutorialNext) _bl_tutorial_go 1 ;;
+        tutorialPrev) _bl_tutorial_go -1 ;;
+        dismissRightClickMenu) _bl_popup=0 ;;
+        submitOrNewline|submitOrNewLine)
+          _bl_submitted=1
+          if [[ $_bl_tutorial == 1 ]]; then _bl_tutorial=2; fi
+          zle .accept-line ;;
+        commentLineSubmit) BUFFER="# ${BUFFER//$'\n'/$'\n# '}"; _bl_submitted=1; zle .accept-line ;;
+        insertNewline) LBUFFER+=$'\n' ;;
+        escapeToNormalMode) _bl_escape ;;
+        exit)
+          if [[ -z $BUFFER ]]; then BUFFER=exit; _bl_submitted=1; zle .accept-line
+          else zle .delete-char; fi ;;
+        cancel) _bl_record_abort "$BUFFER"; zle .send-break ;;
+        runFuzzyHistorySearch) _bl_history_picker normal; [[ $_bl_tutorial == 4 ]] && _bl_tutorial=5 ;;
+        runFuzzyCancelledHistorySearch) _bl_history_picker cancelled ;;
+        clearScreen) zle .clear-screen; _bl_request_position ;;
+        clearBuffer) BUFFER=''; CURSOR=0; REGION_ACTIVE=0 ;;
+        prevHistoryEntry) _bl_prefix_history 1 ;;
+        nextHistoryEntry) _bl_prefix_history -1 ;;
+        undo|redo) zle ".$op" ;;
+        insertChar) _bl_insert_char ;;
+        insertString) (( REGION_ACTIVE )) && zle .kill-region; REGION_ACTIVE=0; LBUFFER+=$payload ;;
+        runBashCommand|runZshCommand) _bl_external "${(Q)payload}" ;;
+        selectAll) MARK=0; CURSOR=$#BUFFER; REGION_ACTIVE=1 ;;
+        copyTarget) _bl_target; _bl_copy "$REPLY" ;;
+        cutSelection) if (( REGION_ACTIVE )); then _bl_target; _bl_copy "$REPLY"; zle .kill-region; REGION_ACTIVE=0; fi ;;
+        pasteSystemClipboard) _bl_paste ;;
+        insertLastWordFromPrevCommand) zle .insert-last-word ;;
+        startPromptDirSelect|promptDir*) _bl_directory "$op" ;;
+        setLeaderKey) _bl_leader_key=$_bl_event_key; (( _bl_leader_until=EPOCHREALTIME+1 )); _bl_prompt_render; zle reset-prompt; _bl_schedule ;;
+        unsetLeaderKey) _bl_leader_until=0; _bl_prompt_render; zle reset-prompt ;;
+        showTooltip)
+          local -i at=$CURSOR
+          while (( at > 0 )) && [[ $BUFFER[at] == [[:space:]] ]]; do (( at-- )); done
+          _bl_tip_at "$at" ;;
+        pair) _bloodline_pair insert "$KEYS" ;;
+        nothing) ;;
+      esac
+      return 0
+    }
+
+    _bl_setup_keys() {
+      local key _bl_normal
+      local -a left right up down enter end tab
+      if [[ $(bindkey -lL main) == *'viins main' ]]; then _bl_vi=1; fi
+      zle -A self-insert bloodline-original-insert
+      if _bloodline_on BLOODLINE_SELECTION || _bloodline_on BLOODLINE_COMPLETE; then
+        zle -N self-insert _bl_insert_char
+      fi
+      bindkey -N bloodline-original main
+      left=(always=moveLeft)
+      right=(always=moveRight)
+      enter=(always=submitOrNewline)
+      end=(always=moveRightEndOfLine)
+      up=()
+      down=()
+      if _bloodline_on BLOODLINE_HISTORY; then
+        up+=(always=moveLineUp cursorOnFirstLine=prevHistoryEntry)
+        down+=(always=moveLineDown cursorOnFinalLine=nextHistoryEntry)
+        _bl_default Ctrl+r always=runFuzzyHistorySearch
+        _bl_default Super+r always=runFuzzyHistorySearch
+        _bl_default Alt+r always=runFuzzyCancelledHistorySearch
+      fi
+      if _bloodline_on BLOODLINE_SUGGEST; then
+        right+=(inlineSuggestionAvailable+cursorAtEnd=inlineSuggestionAccept)
+        end+=(inlineSuggestionAvailable+cursorAtEnd=inlineSuggestionAccept)
+        _bl_default Ctrl+f "${right[@]}"
+        _bl_default Ctrl+Right always=moveRightOneWord inlineSuggestionAvailable+cursorAtEnd=inlineSuggestionAcceptOneWord promptDirSelection=promptDirMoveRight
+        _bl_default Alt+f always=moveRightOneWord inlineSuggestionAvailable+cursorAtEnd=inlineSuggestionAcceptOneWord
+      fi
+      if _bloodline_on BLOODLINE_MOVEMENT; then
+        _bl_default Ctrl+Left always=moveLeftOneWord promptDirSelection=promptDirMoveLeft
+        _bl_default Alt+Left always=moveLeftOneWordPart promptDirSelection=promptDirMoveLeft
+        _bl_default Alt+Right always=moveRightOneWordPart inlineSuggestionAvailable+cursorAtEnd=inlineSuggestionAcceptOneWordPart promptDirSelection=promptDirMoveRight
+        _bl_default Alt+Backspace always=deleteLeftOneWordPart
+        _bl_default Ctrl+Delete always=deleteRightOneWord
+        _bl_default Alt+Delete always=deleteRightOneWordPart
+        _bl_default Ctrl+w always=deleteLeftOneWord
+        _bl_default Alt+w always=deleteLeftOneWord
+        _bl_default Super+Left always=moveLeftStartOfLine
+        _bl_default Super+Right always=moveRightEndOfLine
+        _bl_default Super+Backspace always=deleteLeftUntilStartOfLine
+        _bl_default Super+Delete always=deleteRightUntilEndOfLine
+      fi
+      if _bloodline_on BLOODLINE_PAIRS; then
+        for key in '(' ')' '[' ']' '{' '}' "'" '"'; do _bl_default "$key" always=pair; done
+      fi
+      if _bloodline_on BLOODLINE_PAIRS || _bloodline_on BLOODLINE_SELECTION; then
+        _bl_default Backspace always=deleteLeft
+        _bl_default Ctrl+h always=deleteLeft
+        _bl_default Delete always=deleteRight
+      fi
+      if _bloodline_on BLOODLINE_SELECTION; then
+        for key in Left Right; do
+          _bl_default "Shift+$key" "always=move${key}ExtendSelection"
+          _bl_default "Ctrl+Shift+$key" "always=move${key}OneWordExtendSelection"
+          if _bloodline_on BLOODLINE_MOVEMENT; then
+            _bl_default "Alt+Shift+$key" "always=move${key}OneWordPartExtendSelection"
+          fi
+        done
+        _bl_default Shift+Home always=moveLeftStartOfLineExtendSelection
+        _bl_default Shift+End always=moveRightEndOfLineExtendSelection
+        _bl_default Shift+Up always=moveLineUpExtendSelection
+        _bl_default Shift+Down always=moveLineDownExtendSelection
+        _bl_default Ctrl+Shift+c always=copyTarget
+        _bl_default Ctrl+Shift+x textSelected=cutSelection
+        _bl_default Ctrl+Shift+v always=pasteSystemClipboard
+        _bl_default Super+a always=selectAll
+        _bl_default Super+c always=copyTarget
+        _bl_default Super+v always=pasteSystemClipboard
+        _bl_default Super+x textSelected=cutSelection
+        _bl_default Ctrl+x textSelected=cutSelection
+        _bl_default Ctrl+Shift+a always=selectAll
+      fi
+      if _bloodline_on BLOODLINE_COMPLETE && _bloodline_on BLOODLINE_TAB; then
+        _bl_default Tab always=runTabCompletion tabCompletionAskForFlycomp=flycompAskNextChoice tabCompletionRunningFlycomp=nothing
+        _bl_default Shift+Tab always=runFlycomp tabCompletionAvailable=tabCompletionPrevSuggestion
+        _bl_default Alt+a tabCompletionAvailable=tabCompletionAcceptAll
+        _bl_default Ctrl+Enter tabCompletionAvailable=tabCompletionAcceptAll
+        _bl_default Super+Enter tabCompletionAvailable=tabCompletionAcceptAll
+        _bl_default PageUp tabCompletionAvailable=tabCompletionMovePageUp
+        _bl_default PageDown tabCompletionAvailable=tabCompletionMovePageDown
+        _bl_default y always=insertChar tabCompletionAskForFlycomp=confirmSynthesis
+        _bl_default n always=insertChar tabCompletionAskForFlycomp=declineSynthesis
+        _bl_default b always=insertChar tabCompletionAskForFlycomp=blockSynthesis
+        enter+=(userTriggeredSuggestions+tabCompletionAvailable=tabCompletionAcceptEntry tabCompletionEntrySelected=tabCompletionAcceptEntry tabCompletionAskForFlycomp=flycompAskAcceptChoice
+          tabCompletionRunningFlycomp=nothing tabCompletionWaiting+userTriggeredSuggestions=nothing tabCompletionFlycompResult=runTabCompletion tabCompletionNoResults=escapeToNormalMode)
+        up+=(tabCompletionEntrySelected=tabCompletionMoveUp tabCompletionAskForFlycomp=flycompAskPrevChoice)
+        down+=(tabCompletionAvailable=tabCompletionMoveDown tabCompletionAskForFlycomp=flycompAskNextChoice)
+        left+=(tabCompletionMultiColAvailable=tabCompletionMoveLeft tabCompletionAskForFlycomp=flycompAskPrevChoice)
+        right+=(tabCompletionEntrySelected=tabCompletionAcceptEntry tabCompletionMultiColAvailable=tabCompletionMoveRight tabCompletionAskForFlycomp=flycompAskNextChoice)
+      fi
+      if _bloodline_on BLOODLINE_PROMPT; then
+        left+=('cursorAtStart+!textSelected=startPromptDirSelect' promptDirSelection=promptDirMoveLeft)
+        right+=(promptDirSelection=promptDirMoveRight)
+        end+=(promptDirSelection=promptDirMoveToEnd)
+        enter+=(promptDirSelection=promptDirAcceptEntry)
+        _bl_default Home always=moveLeftStartOfLine promptDirSelection=promptDirMoveToStart
+      fi
+      _bl_default Left "${left[@]}"
+      _bl_default Right "${right[@]}"
+      _bl_default End "${end[@]}"
+      _bl_default Up "${up[@]}"
+      _bl_default Down "${down[@]}"
+      _bl_default Enter "${enter[@]}"
+      _bl_default Shift+Enter always=insertNewline
+      _bl_default Escape always=escapeToNormalMode
+      _bl_default Alt+t always=showTooltip
+      _bl_default Alt+n tutorialActive=tutorialNext
+      _bl_default Alt+p tutorialActive=tutorialPrev
+      _bl_default Ctrl+l always=clearScreen
+      _bl_default Super+l always=clearScreen
+      _bl_default Super+z always=undo
+      _bl_default Super+y always=redo
+      _bl_default Alt+. always=insertLastWordFromPrevCommand
+      _bl_default Ctrl+/ always=commentLineSubmit
+      _bl_default Ctrl+7 always=commentLineSubmit
+      _bl_default Super+/ always=commentLineSubmit
+      _bl_extended_keys
+    }
+"##

@@ -50,7 +50,9 @@ pub fn parse_count(s: str) -> u64 {
     let i: u64 = if n > 0 && (s.byte(0) == 43u8 || s.byte(0) == 45u8) { 1 } else { 0 }
     let v: u64 = 0
     while i < n && is_digit(s.byte(i)) {
-        v = v * 10 + (s.byte(i) - 48u8).to_u64()
+        let digit = (s.byte(i) - 48u8).to_u64()
+        if v > (std.u64.MAX - digit) / 10 { return std.u64.MAX }
+        v = v * 10 + digit
         i += 1
     }
     v
@@ -111,7 +113,13 @@ fn sgr(code: str) -> str {
 
 /// `s` with `%` doubled, so that zsh prompt expansion leaves it alone.
 fn escaped(s: str) -> str {
-    std.text.join(s.split("%"), "%%")
+    let out = ""
+    for ch in s.chars() {
+        if ch == 37u32 { out.push("%%") }
+        else if ch < 32u32 || (ch >= 127u32 && ch < 160u32) { out.push("?") }
+        else { push_scalar(mut out, ch) }
+    }
+    out
 }
 
 /// " <sign><count>" in a colour, or "" when the count is zero.

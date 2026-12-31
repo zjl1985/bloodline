@@ -1,0 +1,383 @@
+namespace bloodline
+
+const ZSH_KEYS: str = r##"
+    # A rule is a literal context=action chain. Only runBashCommand, explicitly
+    # registered by the user, invokes shell code. Input text is never evaluated.
+    typeset -gA _bl_key_names _bl_builtin_keys _bl_custom_keys _bl_remap _bl_modmap _bl_named_codes
+    typeset -ga _bl_context_names _bl_action_names
+    typeset -g _bl_event_key='' _bl_insert='' _bl_leader_key=''
+    typeset -gF 6 _bl_leader_until=0
+    typeset -gi _bl_submitted=0 _bl_vi=0 _bl_normal_mode=0
+    _bl_context_names=(
+      always tutorialActive bufferIsEmpty bufferIsTrimmedEmpty textSelected multilineBuffer editingBufferMode
+      inlineSuggestionAvailable cursorAtStart cursorAtEnd cursorAtEndTrimmed cursorOnFirstLine cursorOnFinalLine
+      leaderKeyActive promptDirSelection rightClickMenuOpen tabCompletionWaiting tabCompletion
+      tabCompletionAvailable tabCompletionEntrySelected tabCompletionPreviewAvailable tabCompletionOneResult
+      tabCompletionMultiColAvailable tabCompletionNoFilteredResults tabCompletionNoResults
+      tabCompletionBackgroundActive userTriggeredSuggestions tabCompletionAskForFlycomp
+      tabCompletionRunningFlycomp tabCompletionFlycompResult fuzzyHistorySearch fuzzyHistorySearchNormalCommands
+      fuzzyHistorySearchCancelledCommands fuzzyHistorySearchNoneSelected
+    )
+    _bl_action_names=(
+      flycompAskToggleChoice flycompAskNextChoice flycompAskPrevChoice flycompAskAcceptChoice
+      inlineSuggestionAccept inlineSuggestionAcceptOneWord inlineSuggestionAcceptOneWordPart inlineSuggestionDismiss
+      dismissRightClickMenu tabCompletionMoveUp tabCompletionMoveDown tabCompletionMoveLeft tabCompletionMoveRight
+      tabCompletionMovePageUp tabCompletionMovePageDown tabCompletionAcceptEntry tabCompletionAcceptAll
+      tabCompletionPrevSuggestion tabCompletionNextSuggestion tabCompletionPromote
+      fuzzyHistorySelectPrev fuzzyHistorySelectPrevCurrentSession fuzzyHistorySelectTopEntry fuzzyHistorySelectNext
+      fuzzyHistorySelectNextCurrentSession fuzzyHistoryScrollPageUp fuzzyHistoryScrollPageDown
+      fuzzyHistoryAcceptEntry fuzzyHistoryAcceptAndEdit fuzzyHistoryAcceptAndRun
+      submitOrNewline submitOrNewLine insertNewline runTabCompletion runFlycomp toggleMouse exit cancel
+      commentLineSubmit runFuzzyHistorySearch runFuzzyCancelledHistorySearch clearScreen clearBuffer
+      deleteLeftUntilStartOfLine deleteLeftOneWordPart deleteLeftOneWord deleteLeft
+      deleteRightUntilEndOfLine deleteRightOneWordPart deleteRightOneWord deleteRight
+      moveLeftStartOfLine moveLeftOneWord moveLeftOneWordPart moveLeftOneWordPartStrict
+      moveLeftOneWordPartFarSide moveLeft moveRightEndOfLine moveRightOneWord moveRightOneWordPart
+      moveRightOneWordPartStrict moveRightOneWordPartFarSide moveRight moveLineUp moveLineDown
+      prevHistoryEntry nextHistoryEntry undo redo insertChar copyTarget cutSelection pasteSystemClipboard
+      insertLastWordFromPrevCommand selectAll nothing startPromptDirSelect promptDirMoveLeft promptDirMoveRight
+      promptDirAcceptEntry promptDirMoveToStart promptDirMoveToEnd escapeToNormalMode setLeaderKey unsetLeaderKey
+      insertString runBashCommand runZshCommand showTooltip tutorialNext tutorialPrev
+    )
+    local action
+    for action in ${(M)_bl_action_names:#move*}; do _bl_action_names+=("${action}ExtendSelection"); done
+
+    # Translate portable key notation to both traditional escape sequences and
+    # CSI-u encodings. A remap changes the event once, so two-way swaps work.
+    _bl_keycode() {
+      emulate -L zsh
+      local input=$1 base mod prefix='' code char encoded
+      local -a split
+      local -i shift_key=0 alt=0 ctrl=0 super=0 number=0
+      if [[ $#input -eq 1 ]]; then base=$input
+      else
+        split=("${(@s:+:)input}")
+        base=$split[-1]
+        split[-1]=()
+        for mod in "${split[@]}"; do
+          case ${(L)mod} in
+            ctrl|control) ctrl=1 ;;
+            shift) shift_key=1 ;;
+            alt|meta|option) alt=1 ;;
+            super|cmd|command) super=1 ;;
+            *) return 1 ;;
+          esac
+        done
+      fi
+      if [[ $#base -gt 1 ]]; then
+        case ${(L)base} in
+          enter|return) base=Enter; number=13 ;;
+          esc|escape) base=Escape; number=27 ;;
+          space) base=Space; number=32 ;;
+          tab) base=Tab; number=9 ;;
+          backtab) base=Tab; shift_key=1; number=9 ;;
+          backspace) base=Backspace; number=127 ;;
+          up) base=Up; code=A ;;
+          down) base=Down; code=B ;;
+          right) base=Right; code=C ;;
+          left) base=Left; code=D ;;
+          home) base=Home; code=H ;;
+          end) base=End; code=F ;;
+          delete|del) base=Delete; code=3~ ;;
+          insert) base=Insert; code=2~ ;;
+          pageup|pgup) base=PageUp; code=5~ ;;
+          pagedown|pgdn) base=PageDown; code=6~ ;;
+          f<1-12>)
+            base=${(U)base}
+            local -a fs=(11 12 13 14 15 17 18 19 20 21 23 24)
+            code=$fs[${base[2,-1]}]'~' ;;
+          *) return 1 ;;
+        esac
+      elif [[ -n $base ]]; then
+        [[ $base == [A-Z] && $input == "$base" ]] && shift_key=1
+        base=${(L)base}
+        number=$(( #base ))
+      else return 1; fi
+      (( ctrl )) && prefix+=Ctrl+
+      (( alt )) && prefix+=Alt+
+      (( shift_key )) && prefix+=Shift+
+      (( super )) && prefix+=Super+
+      REPLY="$prefix$base"
+      local -i m=$(( 1+shift_key+2*alt+4*ctrl+8*super ))
+      reply=()
+      if [[ -n $code ]]; then
+        if (( m == 1 )); then
+          reply+=($'\e['"$code")
+          if [[ $code != *'~' ]]; then reply+=($'\eO'"$code"); fi
+          case $base in Home) reply+=($'\e[1~' $'\e[7~') ;; End) reply+=($'\e[4~' $'\e[8~') ;; esac
+        elif [[ $code == *'~' ]]; then reply+=($'\e['"${code%~};$m~")
+        else reply+=($'\e[1;'"$m$code"); fi
+      else
+        if (( number > 127 && !ctrl )); then
+          char=$base
+        elif (( ctrl && number >= 64 && number <= 126 && $#base == 1 )); then
+          printf -v encoded '\\0%03o' "$(( number & 31 ))"
+          printf -v char '%b' "$encoded"
+        elif (( ctrl && number == 32 )); then char=$'\0'
+        elif (( shift_key && number == 9 )); then char=$'\e[Z'
+        elif (( shift_key && number >= 97 && number <= 122 )); then char=${(U)base}
+        elif (( !ctrl && !shift_key )); then
+          printf -v encoded '\\0%03o' "$number"
+          printf -v char '%b' "$encoded"
+        fi
+        if [[ -n $char ]] && (( !super && !(ctrl && shift_key) )); then
+          if (( alt )); then reply+=($'\e'"$char"); else reply+=("$char"); fi
+        fi
+        if (( m > 1 )); then
+          reply+=($'\e['"$number;${m}u" $'\e[27;'"$m;$number~")
+        elif (( number < 32 || number == 127 )); then reply+=($'\e['"${number}u"); fi
+      fi
+      (( $#reply ))
+    }
+    _bl_route_key() {
+      local -a reply
+      local REPLY raw
+      _bl_keycode "$1" || { _bl_error "invalid key $1"; return 2; }
+      _bl_named_codes[$REPLY]=$reply[1]
+      for raw in "${reply[@]}"; do
+        _bl_key_names[$raw]=$REPLY
+        bindkey -- "$raw" bloodline-key
+      done
+      _bl_normal=$REPLY
+    }
+    # Some terminals encode even plain control keys as CSI-u. Add their
+    # extended forms without taking over the user's legacy Ctrl shortcuts.
+    _bl_extended_keys() {
+      local -a reply
+      local REPLY k raw
+      for k in {a..z}; do
+        _bl_keycode "Ctrl+$k" || continue
+        [[ -n $_bl_named_codes[$REPLY] ]] && continue
+        _bl_named_codes[$REPLY]=$reply[1]
+        for raw in "${(@)reply[2,-1]}"; do
+          _bl_key_names[$raw]=$REPLY
+          bindkey -- "$raw" bloodline-key
+        done
+      done
+      _bl_builtin_keys[Ctrl+c]=$'always=cancel\ntextSelected=copyTarget'
+      _bl_builtin_keys[Ctrl+d]=$'always=deleteRight\nbufferIsEmpty=exit'
+      _bl_builtin_keys[Ctrl+z]=always=undo
+      _bl_builtin_keys[Ctrl+y]=always=redo
+      _bl_builtin_keys[Ctrl+v]=always=pasteSystemClipboard
+      _bl_builtin_keys[Ctrl+m]=always=submitOrNewline
+    }
+    _bl_default() {
+      local _bl_normal
+      _bl_route_key "$1" || return
+      shift
+      _bl_builtin_keys[$_bl_normal]="${(F)@}"
+    }
+    _bl_split_actions() {
+      local src=$1 c quote=''
+      local -i i start=1 depth=0
+      reply=()
+      for (( i=1; i <= $#src; i++ )); do
+        c=$src[i]
+        if [[ -n $quote ]]; then [[ $c == "$quote" ]] && quote=''; continue; fi
+        if [[ $c == \\ ]]; then (( i++ )); continue; fi
+        if [[ $c == (\'|\") && $depth -gt 0 ]]; then quote=$c; continue; fi
+        if [[ $c == '(' ]]; then (( depth++ )); fi
+        if [[ $c == ')' ]]; then (( depth-- )); fi
+        if [[ $c == + && $depth -eq 0 ]]; then
+          reply+=("$src[start,i-1]")
+          start=$(( i+1 ))
+        fi
+      done
+      reply+=("$src[start,-1]")
+      (( depth == 0 ))
+    }
+    _bl_validate_rule() {
+      local left=${1%%=*} right=${1#*=} term name
+      local -a reply
+      [[ $1 == ?*=?* && $1 != *$'\n'* ]] || return 1
+      for term in ${(s:+:)left}; do
+        name=${term#!}
+        (( ${_bl_context_names[(Ie)$name]} )) || return 1
+      done
+      _bl_split_actions "$right" || return 1
+      for term in "${reply[@]}"; do
+        name=${term%%\(*}
+        (( ${_bl_action_names[(Ie)$name]} )) || return 1
+        case $name in
+          insertString|runBashCommand|runZshCommand) [[ $term == "$name"'('*')' ]] || return 1 ;;
+          *) [[ $term == "$name" ]] || return 1 ;;
+        esac
+      done
+      return 0
+    }
+
+    _bl_key_list() {
+      local name filter=$1 rule REPLY
+      local -a reply
+      if [[ -n $filter ]]; then _bl_keycode "$filter" || return 2; filter=$REPLY; fi
+      local -aU keys
+      keys=(${(k)_bl_builtin_keys} ${(k)_bl_custom_keys})
+      for name in ${(o)keys}; do
+        [[ -z $filter || $name == "$filter" ]] || continue
+        if [[ $2 != custom && $_bl_cfg[clear-defaults] != true ]]; then
+          for rule in ${(f)_bl_builtin_keys[$name]}; do printf '%-25s %s\n' "$name" "$rule"; done
+        fi
+        for rule in ${(f)_bl_custom_keys[$name]}; do printf '%-25s %s\n' "$name" "$rule"; done
+      done
+      for name in ${(ok)_bl_remap}; do
+        [[ -z $filter || $name == "$filter" ]] && printf '%-25s → %s\n' "$name" "$_bl_remap[$name]"
+      done
+      for name in ${(ok)_bl_modmap}; do printf '%-25s → %s\n' "$name" "$_bl_modmap[$name]"; done
+      return 0
+    }
+    # A fast Ctrl+x g may match an existing *longer* ZLE binding before
+    # ZLE ever dispatches Ctrl+x. Claim only configured leader pairs.
+    typeset -gA _bl_leader_pairs
+    _bl_link_leaders() {
+      local leader next seq
+      for leader in ${(k)_bl_custom_keys}; do
+        [[ $_bl_custom_keys[$leader] == *'=setLeaderKey'* ]] || continue
+        for next in ${(k)_bl_custom_keys}; do
+          [[ $_bl_custom_keys[$next] == *'leaderKeyActive'* ]] || continue
+          seq="$_bl_named_codes[$leader]$_bl_named_codes[$next]"
+          _bl_leader_pairs[$seq]=$leader
+          _bl_key_names[$seq]=$next
+          bindkey -- "$seq" bloodline-key
+        done
+      done
+      return 0
+    }
+    _bl_key_command() {
+      local _bl_normal src dst item REPLY
+      local -a reply
+      case $1 in
+        bind)
+          [[ $# -eq 3 ]] && _bl_validate_rule "$3" || { _bl_error 'expected KEY context[+context]=action[+action]'; return 2; }
+          _bl_route_key "$2" || return
+          if [[ -n $_bl_custom_keys[$_bl_normal] ]]; then _bl_custom_keys[$_bl_normal]+=$'\n'; fi
+          _bl_custom_keys[$_bl_normal]+=$3
+          _bl_link_leaders ;;
+        list) _bl_key_list "$2" ;;
+        remap)
+          [[ $# -eq 3 ]] || { _bl_error 'key remap expects FROM TO'; return 2; }
+          src=${(C)2} dst=${(C)3}
+          if [[ $src == (Ctrl|Alt|Shift|Super) && $dst == (Ctrl|Alt|Shift|Super) ]]; then
+            _bl_modmap[$src]=$dst
+            for item in {a..z} Left Right Up Down Home End Backspace Delete Tab Enter; do _bl_route_key "$src+$item"; done
+          else
+            _bl_keycode "$3" || { _bl_error "invalid key $3"; return 2; }
+            dst=$REPLY
+            _bl_named_codes[$dst]=$reply[1]
+            _bl_route_key "$2" || return
+            _bl_remap[$_bl_normal]=$dst
+          fi ;;
+        *) _bl_error 'key expects bind, list or remap' ;;
+      esac
+    }
+    _bl_picker_bindings() {
+      local name rule ctx
+      reply=()
+      for name in ${(k)_bl_custom_keys}; do
+        for rule in ${(f)_bl_custom_keys[$name]}; do
+          ctx=${rule%%=*}
+          [[ $ctx == *fuzzyHistorySearch* ]] || continue
+          [[ $ctx == *NormalCommands* && $1 == cancelled ]] && continue
+          [[ $ctx == *CancelledCommands* && $1 != cancelled ]] && continue
+          reply+=(--binding "$name=${rule#*=}")
+        done
+      done
+      return 0
+    }
+    _bl_context_test() {
+      case $1 in
+        always) return 0 ;;
+        tutorialActive) [[ -n $_bl_tutorial ]] ;;
+        bufferIsEmpty) [[ -z $BUFFER ]] ;;
+        bufferIsTrimmedEmpty) [[ -z ${BUFFER//[[:space:]]/} ]] ;;
+        inlineSuggestionAvailable) [[ -n $POSTDISPLAY && ( -n $_bloodline_suggestion || -n $_bl_auto_tail || $POSTDISPLAY != ' ' ) ]] ;;
+        cursorAtEnd) (( CURSOR == $#BUFFER )) ;;
+        cursorAtEndTrimmed) [[ -z ${RBUFFER//[[:space:]]/} ]] ;;
+        cursorAtStart) (( CURSOR == 0 )) ;;
+        cursorOnFirstLine) [[ $LBUFFER != *$'\n'* ]] ;;
+        cursorOnFinalLine) [[ $RBUFFER != *$'\n'* ]] ;;
+        textSelected) (( REGION_ACTIVE && MARK != CURSOR )) ;;
+        multilineBuffer) [[ $BUFFER == *$'\n'* ]] ;;
+        promptDirSelection) (( _bl_dir_index )) ;;
+        editingBufferMode) [[ $_bl_menu_mode == (''|waiting|background) && $_bl_dir_index == 0 && $_bl_popup == 0 ]] ;;
+        tabCompletionWaiting) [[ $_bl_menu_mode == waiting ]] ;;
+        tabCompletion) [[ -n $_bl_menu_mode && $_bl_menu_mode != background ]] ;;
+        tabCompletionAvailable) [[ $_bl_menu_mode == menu && $#_bl_values -gt 0 ]] ;;
+        tabCompletionEntrySelected) (( _bl_selected > 0 )) ;;
+        tabCompletionOneResult) (( $#_bl_values == 1 )) ;;
+        tabCompletionPreviewAvailable) [[ $_bl_selected -gt 0 && $_bl_cfg[inline-preview] == true ]] ;;
+        tabCompletionMultiColAvailable) [[ $_bl_menu_mode == menu && $_bl_cols -gt 1 && $_bl_selected -gt 0 ]] ;;
+        tabCompletionNoFilteredResults|tabCompletionNoResults) [[ $_bl_menu_mode == empty ]] ;;
+        tabCompletionBackgroundActive) [[ $_bl_menu_mode == background ]] ;;
+        userTriggeredSuggestions) (( _bl_menu_trigger )) ;;
+        tabCompletionAskForFlycomp) [[ $_bl_menu_mode == ask ]] ;;
+        tabCompletionRunningFlycomp) [[ $_bl_menu_mode == generating ]] ;;
+        tabCompletionFlycompResult) [[ $_bl_menu_mode == result ]] ;;
+        leaderKeyActive) (( EPOCHREALTIME < _bl_leader_until )) ;;
+        rightClickMenuOpen) (( _bl_popup )) ;;
+        *) return 1 ;;
+      esac
+    }
+    _bl_matches() {
+      local ctx
+      for ctx in ${(s:+:)1}; do
+        if [[ $ctx == '!'* ]]; then _bl_context_test "${ctx[2,-1]}" && return 1
+        else _bl_context_test "$ctx" || return 1; fi
+      done
+      return 0
+    }
+    _bl_dispatch() {
+      local -a rules reply
+      local rule step
+      local -i i
+      rules=("${(@f)1}")
+      for (( i=$#rules; i>=1; i-- )); do
+        rule=$rules[i]
+        [[ -n $rule ]] && _bl_matches "${rule%%=*}" || continue
+        _bl_split_actions "${rule#*=}"
+        for step in "${reply[@]}"; do
+          _bl_action "$step"
+          (( _bl_submitted )) && break
+        done
+        return 0
+      done
+      return 1
+    }
+    _bl_fallback() {
+      local raw=${_bl_named_codes[$_bl_event_key]:-$KEYS} native
+      native=$(bindkey -M bloodline-original -- "$raw" 2>/dev/null)
+      native=${native##* }
+      if [[ $native == self-insert || $native == undefined-key && $#raw == 1 && $raw == [[:print:]] ]]; then
+        if [[ $raw != "$KEYS" ]]; then LBUFFER+=$raw; else _bl_insert_char; fi
+      elif [[ -n $native && -n $widgets[$native] && $native != bloodline-key ]]; then zle "$native"; fi
+      return 0
+    }
+    _bl_key() {
+      emulate -L zsh
+      setopt extendedglob
+      local key=$_bl_key_names[$KEYS] modifier target base
+      local -a parts reply
+      local REPLY
+      _bl_submitted=0
+      if [[ -n $_bl_leader_pairs[$KEYS] ]]; then
+        _bl_event_key=$_bl_leader_pairs[$KEYS]
+        _bl_dispatch "$_bl_custom_keys[$_bl_event_key]"
+      fi
+      _bl_event_key=$key
+      if [[ -n $_bl_remap[$key] ]]; then _bl_event_key=$_bl_remap[$key]
+      elif (( $#_bl_modmap )) && [[ $key == *+* ]]; then
+        parts=("${(@s:+:)key}")
+        base=$parts[-1]; parts[-1]=()
+        for modifier in "${parts[@]}"; do target+="${_bl_modmap[$modifier]:-$modifier}+"; done
+        if _bl_keycode "$target$base"; then _bl_event_key=$REPLY; _bl_named_codes[$REPLY]=$reply[1]; fi
+      fi
+      if [[ $_bl_cfg[key-debug] == true ]]; then
+        _bl_debug_text="$key → $_bl_event_key (${(V)KEYS})"
+        _bl_log debug "key $key"
+      fi
+      if [[ $_bl_event_key != Escape ]]; then _bl_activity; fi
+      if [[ -n $_bl_custom_keys[$_bl_event_key] ]] && _bl_dispatch "$_bl_custom_keys[$_bl_event_key]"; then return 0; fi
+      if [[ $_bl_cfg[clear-defaults] != true ]] && _bl_dispatch "$_bl_builtin_keys[$_bl_event_key]"; then return 0; fi
+      _bl_fallback
+    }
+    zle -N bloodline-key _bl_key
+"##

@@ -1,0 +1,101 @@
+namespace bloodline
+
+// Shell-name completion uses only local account and host files. No DNS
+// lookups, SSH connections or execution of configuration directives.
+fn small_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_regular_bounded(path, 1048576)?.to_str()?) }
+    catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+}
+
+fn host_word(name: str) -> bool {
+    if name.is_empty() || name.starts_with("-") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !is_name(c) && c != B_MINUS && c != DOT && c < 128u8 { return false }
+    }
+    true
+}
+
+struct HostFiles {
+    pub hosts: str,
+    pub config: str,
+    pub known: str,
+}
+
+fn host_choices(pattern: str, files: HostFiles) -> Vec<Choice> {
+    let pos: u64 = 0
+    for i in 0..pattern.len() { if pattern.byte(i) == B_AT { pos = i + 1 } }
+    let prefix = pattern[..pos].clone()
+    let rows: Vec<Choice> = []
+    let sources = [("host", files.hosts.clone()), ("ssh", files.config.clone()), ("known", files.known.clone())]
+    for (source, text) in sources {
+        for line in text.lines() {
+            let body = line[..index_of(line, B_HASH)].clone()
+            let fields = std.text.split_whitespace(body)
+            if fields.is_empty() { continue }
+            if source == "ssh" && !std.text.eq_ignore_ascii_case(fields[0], "host") { continue }
+            let names = if source == "known" {
+                if fields[0].starts_with("|") || fields[0].starts_with("@") { continue }
+                fields[0].split(",")
+            } else { fields.slice(1, fields.len()) }
+            for name in names {
+                let host = name.clone()
+                if name.starts_with("[") {
+                    let close = index_of(name, B_RBRACKET)
+                    if close < name.len() { host = name[1..close].clone() }
+                }
+                let word = "$prefix$host"
+                if host_word(host) && word.starts_with(pattern) {
+                    rows.push(Choice { kind: "host", word, description: source.clone() })
+                    if rows.len() >= 4096 { return rows }
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn account_choices(q: str, passwd: str, account: (str, str)) -> Vec<Choice> {
+    let (home, user) = account
+    let out: Vec<Choice> = []
+    if q == "~" && !home.is_empty() { out.push(Choice { word: "$home/", kind: "home", description: "~", score: 2 }) }
+    if !user.is_empty() && "~$user".starts_with(q) && !home.is_empty() {
+        out.push(Choice { word: "$home/", kind: "home", description: "~$user", score: 1 })
+    }
+    for line in passwd.lines() {
+        if line.starts_with("#") { continue }
+        let fields = line.split(":")
+        if fields.len() < 7 { continue }
+        let username = fields[0]
+        let dir = fields[fields.len() - 2]
+        if !host_word(username) || !"~$username".starts_with(q) || !dir.starts_with("/") { continue }
+        let word = if dir.ends_with("/") { dir.clone() } else { "$dir/" }
+        out.push(Choice { word, kind: "home", description: "~$username" })
+    }
+    out
+}
+
+fn shell_choices(a: Args, accounts: bool) -> Vec<Choice> needs { std.sys.Host } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let q = a.value("query") ?? ""
+    if accounts {
+        return account_choices(q, small_text("/etc/passwd") ?? "", (home, std.sys.Env.var("USER") ?? ""))
+    }
+    let ssh = std.path.join(home, ".ssh")
+    host_choices(q, HostFiles {
+        hosts: small_text("/etc/hosts") ?? "",
+        config: small_text(std.path.join(ssh, "config")) ?? "",
+        known: small_text(std.path.join(ssh, "known_hosts")) ?? "",
+    })
+}
+
+test "hostname completions keep the user prefix and exclude wildcard patterns" {
+    let found = host_choices("me@ho", HostFiles { hosts: "127.0.0.1 localhost host.dev # ignored", config: "Host host-1 * *.local\n  ProxyCommand ignored\n", known: "[host-2]:443 key\n|1|hash key\n" })
+    assert found.len() == 3
+    assert found[0].word == "me@host.dev" && found[2].word == "me@host-2"
+}
+
+test "tilde completions expand home directories to literal paths" {
+    let found = account_choices("~al", "alex:x:123:456:Alex:/home/alex:/bin/sh\n", ("/here", "me"))
+    assert found.len() == 1 && found[0].word == "/home/alex/"
+}

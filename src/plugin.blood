@@ -12,6 +12,7 @@ pub enum Source {
     GitHub { repo: str },
     Gist { id: str },
     Git { url: str },
+    Remote { url: str },
     Local { path: str },
     /// Shell code that is evaluated as it is, the way sheldon's `inline` plugins are.
     Inline { code: str },
@@ -30,6 +31,7 @@ pub struct Plugin {
     pub use_globs: Vec<str> = [],
     pub apply: Vec<str> = [],
     pub profiles: Vec<str> = [],
+    pub hooks: Vec<(str, str)> = [],
 }
 
 pub struct Config {
@@ -37,6 +39,7 @@ pub struct Config {
     pub match_globs: Vec<str> = [],
     pub apply: Vec<str> = [],
     pub plugins: Vec<Plugin> = [],
+    pub templates: Vec<(str, str)> = [],
     pub warnings: Vec<str> = [],
 }
 
@@ -78,10 +81,20 @@ fn valid_repo_id(id: str, segments: u64) -> bool {
     true
 }
 
+fn template_table(move entries: Vec<toml.Entry>, label: str, mut warnings: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for entry in move entries {
+        match move entry.value {
+            .Str { v } => out.push((entry.key, v)),
+            _ => warnings.push("$label.${entry.key}: expected a string"),
+        }
+    }
+    out
+}
+
 fn parse_plugin(name: str, move fields: Vec<toml.Entry>, mut warnings: Vec<str>) -> Plugin {
     let p = Plugin { name: name.clone(), source: .Invalid { reason: "no source" } }
     let found: u64 = 0
-    let remote = false
     for f in move fields {
         let key = f.key
         match move f.value {
@@ -108,7 +121,7 @@ fn parse_plugin(name: str, move fields: Vec<toml.Entry>, mut warnings: Vec<str>)
                         found += 1
                     }
                     "remote" => {
-                        remote = true
+                        p.source = .Remote { url: v }
                         found += 1
                     }
                     "proto" => p.proto = v,
@@ -116,7 +129,7 @@ fn parse_plugin(name: str, move fields: Vec<toml.Entry>, mut warnings: Vec<str>)
                     "tag" => p.tag = v,
                     "branch" => p.branch = v,
                     "dir" => p.dir = v,
-                    "hooks" => warnings.push("plugin '$name': hooks are not supported"),
+                    "hooks" => warnings.push("plugin '$name': hooks must be a table of strings"),
                     _ => warnings.push("plugin '$name': unknown field '$key'"),
                 }
             }
@@ -125,9 +138,14 @@ fn parse_plugin(name: str, move fields: Vec<toml.Entry>, mut warnings: Vec<str>)
                     "use" => p.use_globs = string_list(move items),
                     "apply" => p.apply = string_list(move items),
                     "profiles" => p.profiles = string_list(move items),
-                    "hooks" => warnings.push("plugin '$name': hooks are not supported"),
+                    "hooks" => warnings.push("plugin '$name': hooks must be a table of strings"),
                     _ => warnings.push("plugin '$name': unknown field '$key'"),
                 }
+            }
+            .Table { entries } => {
+                if key == "hooks" {
+                    p.hooks = template_table(move entries, "plugins.$name.hooks", mut warnings)
+                } else { warnings.push("plugin '$name': field '$key' has an unexpected type") }
             }
             _ => warnings.push("plugin '$name': field '$key' has an unexpected type"),
         }
@@ -136,8 +154,14 @@ fn parse_plugin(name: str, move fields: Vec<toml.Entry>, mut warnings: Vec<str>)
         p.source = .Invalid { reason: "more than one source" }
     } else if found == 0 {
         p.source = .Invalid { reason: "no source" }
-    } else if remote {
-        p.source = .Invalid { reason: "remote sources are not supported" }
+    } else if p.source is .Remote { url } && !remote_url(url) {
+        p.source = .Invalid { reason: "remote must be an HTTP(S) URL" }
+    } else if p.source is .Remote { .. } && (!p.dir.is_empty() || !wanted_ref(p).is_empty()) {
+        p.source = .Invalid { reason: "remote files cannot specify dir or git refs" }
+    } else if p.source is .Git { url } && (url.is_empty() || url.starts_with("-") || repo_subdir(url) == "repos") {
+        p.source = .Invalid { reason: "invalid git URL" }
+    } else if wanted_ref(p).starts_with("-") {
+        p.source = .Invalid { reason: "git refs cannot start with a dash" }
     } else if p.source is .GitHub { repo } && !valid_repo_id(repo, 2) {
         p.source = .Invalid { reason: "github must be owner/repo" }
     } else if p.source is .Gist { id } && !valid_repo_id(id, 1) && !valid_repo_id(id, 2) {
@@ -171,6 +195,11 @@ pub fn parse_config(text: str) -> Config fails { toml.Error } {
     if c.shell != "zsh" {
         c.warnings.push("shell = '${c.shell}' is not supported; treating it as zsh")
     }
+    if doc.get_table("templates") is .Some(table) {
+        if table is .Table { entries } {
+            c.templates = template_table(move entries.clone(), "templates", mut c.warnings)
+        }
+    }
     if doc.get_table("plugins") is .Some(table) {
         match move table {
             .Table { entries } => {
@@ -202,6 +231,7 @@ pub fn source_kind(s: Source) -> str {
         .GitHub { .. } => "github",
         .Gist { .. } => "gist",
         .Git { .. } => "git",
+        .Remote { .. } => "remote",
         .Local { .. } => "local",
         .Inline { .. } => "inline",
         .Invalid { .. } => "invalid",
@@ -216,7 +246,7 @@ pub fn describe(s: Source) -> str {
     match s {
         .GitHub { repo } => d.push(repo),
         .Gist { id } => d.push(id),
-        .Git { url } => d.push(url),
+        .Git { url } | .Remote { url } => d.push(url),
         .Local { path } => d.push(path),
         .Inline { .. } => d.push("shell code"),
         .Invalid { reason } => d.push(reason),
@@ -428,7 +458,7 @@ pub fn plugin_files(p: Plugin, root: str, match_globs: [str]) -> Vec<str> needs 
         // Plain paths need no directory walk.
         let out: Vec<str> = []
         for g in p.use_globs {
-            if is_file(std.path.join(root, g)) { out.push(g.clone()) }
+            if dir_is_safe(g) && is_file(std.path.join(root, g)) { out.push(g.clone()) }
         }
         out.sort()
         return out
@@ -610,6 +640,7 @@ pub fn install(p: Plugin, data: str, home: str, mode: Mode) -> Installed needs {
         return r
     }
     match p.source {
+        .Remote { url } => { return install_remote(p, url, data, mode)? }
         .Local { path } => {
             r.root = join_dir(expand_tilde(path, home), p.dir)
             r.status = "checked"
@@ -628,7 +659,7 @@ pub fn install(p: Plugin, data: str, home: str, mode: Mode) -> Installed needs {
     }
     let url = clone_url(p.source, p.proto)
     r.url = url.clone()
-    let dir = std.path.join(data, repo_subdir(url))
+    let dir = std.path.join(data, plugin_location(p))
     let installed = is_dir(std.path.join(dir, ".git"))
     if mode == .Reinstall && exists_path(dir) {
         std.sys.Fs.remove_tree(dir)?
@@ -653,6 +684,7 @@ pub fn install(p: Plugin, data: str, home: str, mode: Mode) -> Installed needs {
             args.push("--branch")
             args.push(wanted_ref(p))
         }
+        args.push("--")
         args.push(url)
         args.push(dir.clone())
         let c = git(data, args)
@@ -724,7 +756,7 @@ pub fn plugin_root(p: Plugin, data: str, home: str) -> str {
         .Local { path } => join_dir(expand_tilde(path, home), p.dir),
         .Inline { .. } => "",
         .Invalid { .. } => "",
-        _ => join_dir(std.path.join(data, repo_subdir(clone_url(p.source, p.proto))), p.dir),
+        _ => join_dir(std.path.join(data, plugin_location(p)), p.dir),
     }
 }
 

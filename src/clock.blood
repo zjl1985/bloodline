@@ -1,0 +1,88 @@
+namespace bloodline
+
+// A frame source for animated prompts. Zsh's zselect only has centisecond
+// precision. Absolute deadlines keep 24, 60 and 120 Hz from drifting, and a
+// closed ZLE descriptor ends the producer on the next write.
+fn frame_source(a: Args) -> u8 needs { std.sys.Host } {
+    let hz = parse_count(a.value("fps") ?? "")
+    if hz == 0 || hz > 120 { return die("pulse: --fps expects 1..120") }
+    let interval: u64 = 1000000000 / hz
+    let deadline = std.sys.Clock.now()
+    std.sys.Process.ignore_sigpipe()
+    loop {
+        let now = std.sys.Clock.now()
+        if now > deadline + interval { deadline = now }
+        deadline += interval
+        if deadline > now { std.sys.Clock.sleep(std.time.Duration { ns: (deadline - now).to_i64() }) }
+        try { std.sys.Stdio.write_out("t")? } catch { std.sys.IoError { .. } => return 0 }
+    }
+}
+
+fn padded_time(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+fn clock_format(now: std.time.Timestamp, offset: i64, fmt: str) -> str {
+    let dt = std.time.at_offset(now, offset)
+    let hours = dt.time.hour.to_i64()
+    let hr12 = if hours % 12 == 0 { 12 } else { hours % 12 }
+    let ampm = if hours < 12 { "AM" } else { "PM" }
+    let frac = std.time.format_civil(dt, "%N")
+    let zone = if offset < 0 { -offset } else { offset }
+    let sign = if offset < 0 { "-" } else { "+" }
+    let out = ""
+    let i: u64 = 0
+    while i < fmt.len() {
+        let next = fmt.find_from("%", i) ?? fmt.len()
+        out.push(fmt[i..next])
+        if next == fmt.len() { break }
+        i = next + 1
+        if i == fmt.len() { out.push("%"); break }
+        let dot = fmt.byte(i) == DOT
+        if dot { i += 1 }
+        let width_start = i
+        while i < fmt.len() && is_digit(fmt.byte(i)) { i += 1 }
+        let digits = i - width_start
+        let colon = i < fmt.len() && fmt.byte(i) == B_COLON
+        if colon { i += 1 }
+        if i == fmt.len() { out.push(fmt[next..]); break }
+        let tag = fmt.byte(i)
+        i += std.text.decode_char(fmt, i).len
+        if tag == 102u8 || tag == 78u8 {
+            let width = if digits == 0 { 9 } else { std.num.min(parse_count(fmt[width_start..width_start + digits]), 9) }
+            if dot && digits == 0 {
+                while width > 0 && frac.byte(width - 1) == B_ZERO { width -= 1 }
+            }
+            if width > 0 {
+                if dot { out.push(".") }
+                out.push(frac[..width])
+            }
+        } else if tag == 122u8 {
+            out.push(sign)
+            out.push(padded_time(zone / 3600))
+            if colon { out.push(":") }
+            out.push(padded_time((zone / 60) % 60))
+        } else if tag == 115u8 { out.push("${now.ns / 1000000000}") }
+        else if tag == 73u8 { out.push(padded_time(hr12)) }
+        else if tag == 112u8 { out.push(ampm) }
+        else if tag == 80u8 { out.push(std.text.ascii_lower_str(ampm)) }
+        else if tag == 82u8 { std.time.push_civil(mut out, dt, "%H:%M") }
+        else if tag == 114u8 {
+            out.push(padded_time(hr12))
+            std.time.push_civil(mut out, dt, ":%M:%S ")
+            out.push(ampm)
+        } else if tag == 68u8 { std.time.push_civil(mut out, dt, "%m/%d/%y") }
+        else if tag == 110u8 { out.push("\n") }
+        else if tag == 116u8 { out.push("\t") }
+        else { std.time.push_civil(mut out, dt, fmt[next..i]) }
+    }
+    out
+}
+
+test "local clock fractions, zone offset and escaped percent" {
+    let t = std.time.Timestamp { ns: 123456789 }
+    assert clock_format(t, 0, "%F %T%.3f %z %%f %s") == "1970-01-01 00:00:00.123 +0000 %f 0"
+    assert clock_format(t, -19800, "%F %r %:z") == "1969-12-31 06:30:00 PM -05:30"
+    assert clock_format(t, 28800, "%R %I %p %6f %N") == "08:00 08 AM 123456 123456789"
+    assert clock_format(std.time.Timestamp { ns: 0 }, 0, "%T%.f") == "00:00:00"
+}

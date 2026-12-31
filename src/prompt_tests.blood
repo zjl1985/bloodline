@@ -75,3 +75,8 @@ test "parse count" {
     assert parse_count("") == 0
     assert parse_count("x") == 0
 }
+
+test "prompt paths and git names cannot emit control codes" {
+    assert escaped("a\x1b]52;c;x\x07\n%") == "a?]52;c;x??%%"
+    assert !left(0, "/tmp/evil\x1b[6n", "", GitInfo {}, "❯", 4).contains("\x1b[6n")
+}

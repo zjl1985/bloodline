@@ -16,6 +16,8 @@ pub enum Kind {
     LongOption,
     Quoted,
     Subst,
+    Parameter,
+    Unset,
     Glob,
     History,
     Path,
@@ -46,7 +48,11 @@ pub struct Theme {
     pub option: str = "fg=cyan",
     pub long_option: str = "fg=cyan",
     pub quoted: str = "fg=yellow",
+    pub single: str = "",
+    pub double: str = "",
     pub subst: str = "fg=cyan",
+    pub parameter: str = "",
+    pub unset: str = "fg=red",
     pub glob: str = "fg=blue,bold",
     pub history: str = "fg=blue,bold",
     pub path: str = "fg=blue,underline",
@@ -67,6 +73,8 @@ pub fn Theme.attrs(t: Theme, kind: Kind) -> str {
         .LongOption => t.long_option.clone(),
         .Quoted => t.quoted.clone(),
         .Subst => t.subst.clone(),
+        .Parameter => t.parameter.clone(),
+        .Unset => t.unset.clone(),
         .Glob => t.glob.clone(),
         .History => t.history.clone(),
         .Path => t.path.clone(),
@@ -90,8 +98,12 @@ pub fn Theme.from_env() -> Theme needs { std.sys.Env } {
     t.assign = std.sys.Env.var("BLOODLINE_HL_ASSIGN") ?? t.assign
     t.option = std.sys.Env.var("BLOODLINE_HL_OPTION") ?? t.option
     t.long_option = std.sys.Env.var("BLOODLINE_HL_LONG_OPTION") ?? t.long_option
+    t.single = std.sys.Env.var("BLOODLINE_HL_SINGLE") ?? ""
+    t.double = std.sys.Env.var("BLOODLINE_HL_DOUBLE") ?? ""
     t.quoted = std.sys.Env.var("BLOODLINE_HL_QUOTED") ?? t.quoted
     t.subst = std.sys.Env.var("BLOODLINE_HL_SUBST") ?? t.subst
+    t.parameter = t.subst.clone()
+    t.unset = std.sys.Env.var("BLOODLINE_HL_UNSET") ?? t.unset
     t.glob = std.sys.Env.var("BLOODLINE_HL_GLOB") ?? t.glob
     t.history = std.sys.Env.var("BLOODLINE_HL_HISTORY") ?? t.history
     t.path = std.sys.Env.var("BLOODLINE_HL_PATH") ?? t.path
@@ -105,7 +117,7 @@ pub fn Theme.from_env() -> Theme needs { std.sys.Env } {
 /// that they win over the word they sit in.
 fn is_part(k: Kind) -> bool {
     match k {
-        .Quoted | .Subst | .Glob | .History | .Unknown => true,
+        .Quoted | .Subst | .Parameter | .Unset | .Glob | .History | .Unknown => true,
         _ => false,
     }
 }
@@ -132,6 +144,11 @@ pub fn render(line: str, spans: Vec<Span>, theme: Theme) -> str {
     for pass in 0..2 {
         for s in spans {
             let attrs = theme.attrs(s.kind)
+            if s.kind == .Quoted {
+                let start = if line.byte(s.start) == B_DOLLAR { s.start + 1 } else { s.start }
+                if start < s.end && line.byte(start) == B_SQUOTE && !theme.single.is_empty() { attrs = theme.single.clone() }
+                if start < s.end && line.byte(start) == B_DQUOTE && !theme.double.is_empty() { attrs = theme.double.clone() }
+            }
             if is_part(s.kind) == (pass == 1) && s.end > s.start && !attrs.is_empty() {
                 out.push("${map[s.start]} ${map[s.end]} $attrs\n")
             }
@@ -357,7 +374,9 @@ fn scan_dquote(line: str, from: u64, mut parts: Vec<Span>) -> u64 {
                 parts.push(Span { start: j, end: e, kind: if closed { .Subst } else { .Unknown } })
                 continue(e)
             }
-            continue(dollar_end(line, j))
+            let end = dollar_end(line, j)
+            parameter_span(line, j, end, mut parts)
+            continue(end)
         }
         if c == B_BTICK {
             let e = escaped_end(line, j + 1, B_BTICK)
@@ -397,7 +416,9 @@ fn scan_dollar(line: str, j: u64, mut parts: Vec<Span>) -> u64 {
         parts.append_move(move inner)
         return e
     }
-    dollar_end(line, j)
+    let end = dollar_end(line, j)
+    parameter_span(line, j, end, mut parts)
+    end
 }
 
 /// Scans one word that starts at `from`, pushing spans for its quoted, expanded, glob
@@ -431,6 +452,11 @@ fn scan_word(line: str, from: u64, mut parts: Vec<Span>) -> (u64, bool) {
         if c == B_BTICK {
             let e = escaped_end(line, j + 1, B_BTICK)
             parts.push(Span { start: j, end: e, kind: if closed_with(line, j + 1, e, B_BTICK) { .Subst } else { .Unknown } })
+            continue(e, false)
+        }
+        if is_extglob(c) && j + 1 < n && line.byte(j + 1) == B_LPAREN {
+            let e = group_end(line, j + 2, B_LPAREN, B_RPAREN)
+            parts.push(Span { start: j, end: e, kind: .Glob })
             continue(e, false)
         }
         if c == B_BANG && (j == from || line.byte(j - 1) == B_EQ) {
@@ -560,6 +586,11 @@ fn is_path_candidate(w: str) -> bool {
 pub fn lex(line: str, aliases: [str]) -> Vec<Span> {
     let n = line.len()
     let spans: Vec<Span> = []
+    let docs: Vec<HereDocument> = []
+    let here = ""
+    let case_depth: u64 = 0
+    let header = ""
+    let pattern = false
     loop (i: u64 = 0, cmd_pos: bool = true, after_redir: bool = false, pending: u8 = 0, cond: bool = false) {
         if i >= n {
             break spans
@@ -567,14 +598,24 @@ pub fn lex(line: str, aliases: [str]) -> Vec<Span> {
         let c = line.byte(i)
 
         if is_space(c) {
-            continue(i + 1, cmd_pos, false, pending, cond)
+            continue(i + 1, cmd_pos, after_redir, pending, cond)
         }
         if c == B_NL {
-            continue(i + 1, true, false, 0, cond)
+            let next = here_data(line, i + 1, docs, mut spans)
+            docs.clear()
+            here = ""
+            continue(next, true, false, 0, cond)
         }
         if c == B_HASH {
-            spans.push(Span { start: i, end: n, kind: .Comment })
-            break spans
+            let end = line.find_from("\n", i) ?? n
+            spans.push(Span { start: i, end, kind: .Comment })
+            continue(end, true, false, 0, cond)
+        }
+        if pattern && c != B_SEMI && !line[i..].starts_with("esac") {
+            let end = case_end(line, i)
+            if end > i { spans.push(Span { start: i, end, kind: .Glob }) }
+            pattern = false
+            continue(end, true, false, 0, cond)
         }
         // Inside [[ ... ]] every operator is just punctuation.
         if cond && is_meta(c) {
@@ -582,6 +623,7 @@ pub fn lex(line: str, aliases: [str]) -> Vec<Span> {
         }
         if c == B_SEMI {
             let e = if i + 1 < n && line.byte(i + 1) == B_SEMI { i + 2 } else { i + 1 }
+            if case_depth > 0 && e == i + 2 { pattern = true }
             continue(e, true, false, 0, cond)
         }
         if c == B_PIPE {
@@ -609,6 +651,8 @@ pub fn lex(line: str, aliases: [str]) -> Vec<Span> {
         }
         if c == B_LT || c == B_GT || (is_digit(c) && redir_after_digits(line, i)) {
             let e = redir_end(line, i)
+            let op = line[i..e]
+            if (op.ends_with("<<") && !op.ends_with("<<<")) || op.ends_with("<<-") { here = op.clone() }
             spans.push(Span { start: i, end: e, kind: .Redir })
             continue(e, cmd_pos, true, pending, cond)
         }
@@ -630,6 +674,14 @@ pub fn lex(line: str, aliases: [str]) -> Vec<Span> {
         let (end, literal) = scan_word(line, i, mut spans)
         let w = line[i..end]
 
+        if after_redir && !here.is_empty() {
+            let delim = unquote_delimiter(move w.clone())
+            let quoted = delim != w
+            docs.push(HereDocument { delimiter: delim, quoted, tabs: here.ends_with("-") })
+            here = ""
+            if literal { spans.push(Span { start: i, end, kind: .Redir }) }
+            continue(end, cmd_pos, false, pending, cond)
+        }
         if after_redir {
             // The target of a redirection is never a command or an option.
             if literal && is_path_candidate(w) {
@@ -647,7 +699,15 @@ pub fn lex(line: str, aliases: [str]) -> Vec<Span> {
             }
             continue(end, false, false, 0, cond)
         }
-        if literal && is_closing_reserved(w) {
+        if literal && w == "in" && !header.is_empty() {
+            spans.push(Span { start: i, end, kind: .Reserved })
+            pattern = header == "case"
+            header = ""
+            continue(end, false, false, 0, cond)
+        }
+        if literal && is_closing_reserved(w) && (cmd_pos || w == "esac") {
+            if w == "esac" && case_depth > 0 { case_depth -= 1; pattern = false }
+            header = ""
             spans.push(Span { start: i, end, kind: .Reserved })
             continue(end, w != "fi" && w != "done" && w != "esac" && w != "end", false, 0, cond)
         }
@@ -664,6 +724,10 @@ pub fn lex(line: str, aliases: [str]) -> Vec<Span> {
             }
             if is_opening_reserved(w) {
                 spans.push(Span { start: i, end, kind: .Reserved })
+                if w == "for" || w == "select" || w == "case" {
+                    if w == "case" { case_depth += 1 }
+                    header = w.clone()
+                }
                 if w == "repeat" { continue(end, true, false, 1, cond) }
                 if w == "function" { continue(end, true, false, 1, cond) }
                 continue(end, w == "if" || w == "while" || w == "until" || w == "!" || w == "{", false, 0, cond)

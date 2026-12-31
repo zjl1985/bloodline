@@ -1,0 +1,66 @@
+namespace bloodline
+
+fn picker_key(code: u32, mods: u8) -> str {
+    let out = ""
+    if (mods & terminal.MOD_CTRL) != 0u8 { out.push("Ctrl+") }
+    if (mods & terminal.MOD_ALT) != 0u8 { out.push("Alt+") }
+    if (mods & terminal.MOD_SHIFT) != 0u8 { out.push("Shift+") }
+    if (mods & terminal.MOD_SUPER) != 0u8 { out.push("Super+") }
+    if code == terminal.KEY_UP { out.push("Up") }
+    else if code == terminal.KEY_DOWN { out.push("Down") }
+    else if code == terminal.KEY_LEFT { out.push("Left") }
+    else if code == terminal.KEY_RIGHT { out.push("Right") }
+    else if code == terminal.KEY_HOME { out.push("Home") }
+    else if code == terminal.KEY_END { out.push("End") }
+    else if code == terminal.KEY_PAGE_UP { out.push("PageUp") }
+    else if code == terminal.KEY_PAGE_DOWN { out.push("PageDown") }
+    else if code == terminal.KEY_TAB { out.push("Tab") }
+    else if code == terminal.KEY_ESCAPE { out.push("Escape") }
+    else if code == terminal.KEY_BACKSPACE { out.push("Backspace") }
+    else if code == terminal.KEY_ENTER { out.push("Enter") }
+    else if code == 32u32 { out.push("Space") }
+    else if code >= terminal.KEY_F1 && code < terminal.KEY_F1 + 12u32 { out.push("F${code - terminal.KEY_F1 + 1u32}") }
+    else if code >= 32u32 && code <= 0x10FFFFu32 { push_scalar(mut out, code) }
+    out
+}
+
+fn picker_binding(mut s: State, code: u32, mods: u8) -> Option<tui.Action> {
+    if s.bindings.is_empty() { return .None }
+    let key = picker_key(code, mods)
+    let i = s.bindings.len()
+    while i > 0 {
+        i -= 1
+        let binding = s.bindings[i].clone()
+        let at = index_of(binding, B_EQ)
+        if at == binding.len() || binding[..at] != key { continue }
+        let actions = binding[at + 1..].clone()
+        for op in actions.split("+") {
+            match op {
+                "fuzzyHistorySelectPrev" | "moveLineUp" => history_step(mut s, -1, false),
+                "fuzzyHistorySelectNext" | "moveLineDown" => history_step(mut s, 1, false),
+                "fuzzyHistorySelectPrevCurrentSession" => history_step(mut s, -1, true),
+                "fuzzyHistorySelectNextCurrentSession" => history_step(mut s, 1, true),
+                "fuzzyHistorySelectTopEntry" => move_selection(mut s, -1000),
+                "fuzzyHistoryScrollPageUp" => move_selection(mut s, -s.rows.to_i64()),
+                "fuzzyHistoryScrollPageDown" => move_selection(mut s, s.rows.to_i64()),
+                "clearBuffer" => { s.query = ""; rerank(mut s) }
+                "deleteLeft" => { pop_query(mut s, false); rerank(mut s) }
+                "escapeToNormalMode" | "cancel" => return .Some(.Quit),
+                "fuzzyHistoryAcceptEntry" | "fuzzyHistoryAcceptAndEdit" | "fuzzyHistoryAcceptAndRun" | "submitOrNewline" => {
+                    s.run = s.allow_run && (op == "fuzzyHistoryAcceptAndRun" || actions.contains("submitOrNewline"))
+                    accept(mut s)
+                    return .Some(.Quit)
+                }
+                "nothing" => (),
+                _ => {
+                    if op.starts_with("insertString(") && op.ends_with(")") {
+                        s.query.push(op[13..op.len() - 1])
+                        rerank(mut s)
+                    }
+                }
+            }
+        }
+        return .Some(.Redraw)
+    }
+    .None
+}

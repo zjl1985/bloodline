@@ -1,0 +1,394 @@
+namespace bloodline
+
+const ZSH_TERMINAL: str = r##"
+    typeset -gi _bl_mouse=0 _bl_mouse_paused=0 _bl_terminal=0 _bl_focus=1 _bl_kitty=0
+    typeset -gi _bl_origin_row=0 _bl_pending_row=0 _bl_popup=0 _bl_drag=-1
+    typeset -gi _bl_clicks=0 _bl_click_pos=-1 _bl_origin_offset=0 _bl_clock=0
+    typeset -gF 6 _bl_click_time=0
+    typeset -g _bl_shape='' _bl_tooltip=''
+    _bl_emit() {
+      [[ -o interactive && $TERM != (dumb|unknown|'') ]] || return 0
+      print -rn -- "$1" > /dev/tty 2>/dev/null
+    }
+    _bl_shell_cwd() {
+      [[ $_bl_cfg[send-shell-integration-codes] == full ]] || return 0
+      local cwd=${PWD//[[:cntrl:]]/?} host=${HOST//[^a-zA-Z0-9.-]/}
+      local url=${cwd//\%/%25}
+      url=${url// /%20}
+      url=${url//\#/%23}
+      url=${url//\?/%3F}
+      cwd=${cwd//\\/\\\\}
+      cwd=${cwd//\;/\\x3b}
+      _bl_emit $'\e]7;file://'"$host$url"$'\a\e]633;P;Cwd='"$cwd"$'\a'
+    }
+    _bl_shell_start() {
+      if [[ $_bl_cfg[send-shell-integration-codes] == full ]]; then _bl_emit $'\e]133;C\a\e]633;C\a'; fi
+    }
+    _bl_shell_end() {
+      if [[ $_bl_cfg[send-shell-integration-codes] == full ]]; then
+        _bl_emit $'\e]133;D;'"$_bl_last_rc"$'\a\e]633;D;'"$_bl_last_rc"$'\a'
+      fi
+    }
+    _bl_mouse_disable() {
+      if (( _bl_mouse )); then _bl_emit $'\e[?1003l\e[?1002l\e[?1000l\e[?1006l'; fi
+      if [[ -n $_bl_shape ]]; then _bl_emit $'\e]22;default\a'; fi
+      _bl_shape='' _bl_mouse=0 _bl_drag=-1 _bl_popup=0 _bl_tooltip=''
+      return 0
+    }
+    _bl_mouse_enable() {
+      if [[ $_bl_cfg[mode] != disabled ]] && (( ! _bl_mouse && _bl_terminal && ! _bl_normal_mode )); then
+        _bl_emit $'\e[?1006h\e[?1003h'
+        _bl_mouse=1 _bl_mouse_paused=0
+        _bl_request_position
+      fi
+      return 0
+    }
+    _bl_toggle_mouse() {
+      [[ $_bl_cfg[mode] != disabled ]] || return 0
+      if (( _bl_mouse )); then _bl_mouse_disable; _bl_mouse_paused=2
+      else _bl_mouse_paused=0; _bl_mouse_enable; fi
+      _bl_prompt_render
+      zle reset-prompt
+    }
+    _bl_terminal_start() {
+      (( _bl_terminal )) && return 0
+      _bl_terminal=1
+      if [[ $_bl_cfg[mode] != disabled ]]; then
+        _bl_emit $'\e[?1004h'
+        (( _bl_mouse_paused == 0 )) && _bl_mouse_enable
+      fi
+      return 0
+    }
+    _bl_terminal_begin() {
+      _bl_terminal=0 _bl_startup_pending=0 _bl_origin_row=0 _bl_pending_row=0
+      [[ $TERM != (dumb|unknown|'') ]] || return 0
+      if [[ $_bl_cfg[enable-extended-key-codes] == true ]]; then
+        _bl_emit $'\e[>1u'
+        _bl_kitty=1
+      fi
+      if [[ $_bl_cfg[mode] != disabled ]]; then
+        _bl_startup_pending=1
+        (( _bl_startup_due=EPOCHREALTIME + _bl_cfg[set-delayed-startup-ms]/1000.0 ))
+        if (( ! $+builtins[zselect] || _bl_cfg[set-delayed-startup-ms] == 0 )); then _bl_startup_pending=0; _bl_terminal_start; fi
+      fi
+      _bl_cursor_begin
+      return 0
+    }
+    _bl_terminal_end() {
+      _bl_mouse_disable
+      if (( _bl_terminal )); then _bl_emit $'\e[?1004l'; fi
+      if (( _bl_kitty )); then _bl_emit $'\e[<u'; fi
+      _bl_cursor_end
+      _bl_terminal=0 _bl_kitty=0 _bl_startup_pending=0 _bl_pending_row=0
+      return 0
+    }
+
+    # Convert between editor character offsets and terminal cells. One-based
+    # terminal coordinates, zero-based ZLE offsets. Never split a wide scalar.
+    _bl_cells() {
+      local -i limit=$1 px=${2:-0} py=${3:-0} x=$(( _bl_prompt_cols % COLUMNS + 1 )) y=1 i w
+      local c REPLY
+      for (( i=1; i <= limit; i++ )); do
+        c=$BUFFER[i]
+        if [[ $c == $'\n' ]]; then
+          (( py == y )) && break
+          (( y++ )); x=1; continue
+        elif [[ $c == $'\t' ]]; then w=$(( 8 - (x-1)%8 ))
+        elif [[ $c == [[:ascii:]] ]]; then w=1
+        else _bl_width "$c"; w=$REPLY; fi
+        if (( x+w-1 > COLUMNS )); then (( y++ )); x=1; fi
+        (( py > 0 && (y > py || (y == py && x+w > px)) )) && break
+        (( x+=w ))
+        if (( x > COLUMNS )); then (( y++ )); x=1; fi
+      done
+      reply=("$x" "$y" "$(( i - 1 ))")
+    }
+    _bl_request_position() {
+      if (( _bl_mouse && ! _bl_pending_row )); then
+        local -a reply
+        _bl_cells "$CURSOR"
+        _bl_origin_offset=$(( reply[2] - 1 ))
+        _bl_pending_row=1
+        _bl_emit $'\e[6n'
+      fi
+      return 0
+    }
+    _bl_position() {
+      local row=${KEYS#*$'\e['} col='' ch
+      row=${row%\;}
+      repeat 7; do
+        read -r -k 1 -t 0.05 ch || break
+        [[ $ch == [0-9] ]] || break
+        col+=$ch
+      done
+      if [[ $ch == R && $row == <1-> && $col == <1-> ]]; then
+        _bl_origin_row=$(( row - _bl_origin_offset ))
+        (( _bl_origin_row < 1 )) && _bl_origin_row=1
+        _bl_pending_row=0
+      fi
+      return 0
+    }
+    _bl_focus_event() {
+      if [[ $KEYS == *I ]]; then
+        _bl_focus=1
+        if [[ $_bl_cfg[mode] == smart && $_bl_mouse_paused == 1 ]]; then
+          _bl_mouse_enable; _bl_prompt_render; zle reset-prompt
+        fi
+        _bl_request_position
+      else _bl_focus=0; fi
+      return 0
+    }
+    _bl_pointer() {
+      if [[ $_bl_cfg[change-shape] == true && $_bl_shape != "$1" ]]; then
+        _bl_shape=$1
+        _bl_emit $'\e]22;'"$1"$'\a'
+      fi
+    }
+    _bl_tip_at() {
+      emulate -L zsh
+      setopt extendedglob
+      local -i pos=$1
+      local prefix=$BUFFER[1,pos] suffix=$BUFFER[pos+1,-1] word name desc='' file
+      local -a stat
+      word="${prefix##*[[:space:]\;\|\&\(\)]}${suffix%%[[:space:]\;\|\&\(\)]*}"
+      word=${(Q)word}
+      if [[ $word == '$'* ]]; then
+        name=${word#\$}
+        name=${name#\{}; name=${name%\}}
+        if [[ $name == [a-zA-Z_][a-zA-Z0-9_]# ]]; then
+          if [[ ${(U)name} == (*TOKEN*|*PASS*|*SECRET*|*KEY*|*CREDENTIAL*|*COOKIE*) ]]; then desc="$name · hidden"
+          elif (( ${+parameters[$name]} )); then desc="$name = ${(P)name}"
+          else desc="$name · unset"; fi
+        fi
+      elif [[ -n $word ]]; then
+        file=$word
+        [[ $file == '~/'* ]] && file="$HOME/$file[3,-1]"
+        if [[ -n $aliases[$word] ]]; then desc="$word → $aliases[$word]"
+        elif [[ -n $functions[$word] ]]; then desc="$word · shell function ${functions_source[$word]-}"
+        elif [[ -n $builtins[$word] ]]; then desc="$word · zsh builtin"
+        elif [[ -n $commands[$word] ]]; then desc="$word · $commands[$word]"
+        elif [[ -e $file ]] && zstat -A stat +size -- "$file" 2>/dev/null; then
+          desc="${file:A} · $stat[1] bytes"
+        elif [[ $word == -* ]]; then
+          local prog=${BUFFER%%[[:space:]]*}
+          if [[ $prog == [a-zA-Z0-9_][a-zA-Z0-9_.+-]# && -f $_bl_cfg[flycomp-output]/$prog.json ]]; then
+            desc=$(command "$_bloodline_bin" complete list --cache-dir "$_bl_cfg[flycomp-output]" --query "$word" --limit 1 -- "$prog")
+          fi
+        else desc="$word · no definition found"; fi
+      fi
+      _bl_tooltip=${desc[1,400]//[[:cntrl:]]/ }
+      return 0
+    }
+
+    _bl_prompt_hit() {
+      local -i x=$1 left=$2 down=$3 col=1 i n
+      local REPLY shown label name component
+      if (( left )); then _bl_visible "$_bl_last_lhs"
+      else
+        _bl_visible "$_bl_last_rhs"
+        (( x -= COLUMNS - _bl_right_cols - ${ZLE_RPROMPT_INDENT:-1} ))
+      fi
+      shown=$REPLY
+      for name in ${(k)_bl_widgets}; do
+        [[ $_bl_widgets[$name] == (copy-buffer|mouse-mode) ]] || continue
+        _bl_widget_value "$name"
+        _bl_template "$REPLY"
+        _bl_visible "$_bl_expanded"
+        label=$REPLY
+        [[ -n $label && $shown == *"$label"* ]] || continue
+        _bl_width "${shown%%"$label"*}"; col=$(( REPLY+1 ))
+        _bl_width "$label"
+        if (( x >= col && x < col + REPLY )); then
+          _bl_pointer pointer
+          if [[ $_bl_widgets[$name] == copy-buffer ]]; then
+            _bl_tooltip='Copy command to clipboard'
+            (( down )) && _bl_copy "$BUFFER"
+          else
+            _bl_tooltip='Toggle mouse capture'
+            (( down )) && _bl_toggle_mouse
+          fi
+          return 0
+        fi
+      done
+      for (( i=1; i <= $#_bl_dirs; i++ )); do
+        component=${_bl_dirs[i]:t}
+        [[ $_bl_dirs[i] == "$HOME" && $shown == *'~'* ]] && component='~'
+        [[ -n $component && $shown == *"$component"* ]] || continue
+        _bl_width "${shown%"$component"*}"; col=$(( REPLY+1 ))
+        _bl_width "$component"
+        if (( x >= col && x < col + REPLY )); then
+          _bl_pointer pointer
+          _bl_tooltip="cd ${_bl_dirs[i]//[[:cntrl:]]/?}"
+          if (( down )); then _bl_dir_index=$i; _bl_directory promptDirAcceptEntry; fi
+          return 0
+        fi
+      done
+      _bl_pointer default
+      return 0
+    }
+    _bl_select_click() {
+      local -i p=$1 lo=$1 hi=$1
+      if (( p == _bl_click_pos && EPOCHREALTIME - _bl_click_time < 0.42 )); then (( _bl_clicks++ ))
+      else _bl_clicks=1; fi
+      _bl_click_time=$EPOCHREALTIME _bl_click_pos=$p
+      if [[ $_bl_cfg[select-with-mouse] == true ]]; then
+        case $_bl_clicks in
+          2)
+            while (( lo > 0 )) && [[ $BUFFER[lo] != [[:space:]] ]]; do (( lo-- )); done
+            while (( hi < $#BUFFER )) && [[ $BUFFER[hi+1] != [[:space:]] ]]; do (( hi++ )); done ;;
+          3)
+            while (( lo > 0 )) && [[ $BUFFER[lo] != $'\n' ]]; do (( lo-- )); done
+            while (( hi < $#BUFFER )) && [[ $BUFFER[hi+1] != $'\n' ]]; do (( hi++ )); done ;;
+          <4->) lo=0 hi=$#BUFFER ;;
+        esac
+      fi
+      MARK=$lo CURSOR=$hi _bl_drag=$lo
+      REGION_ACTIVE=$(( hi != lo ))
+      return 0
+    }
+    _bl_mouse_event() {
+      emulate -L zsh
+      setopt extendedglob
+      local report='' ch
+      local -a fields reply
+      local -i b x y row last pos button down move wheel index
+      repeat 32; do
+        read -r -k 1 -t 0.05 ch || return 0
+        if [[ $ch == (M|m) ]]; then break; fi
+        [[ $ch == [0-9\;] ]] || return 0
+        report+=$ch
+      done
+      [[ $report == <0-255>\;<1-65535>\;<1-65535> && $ch == (M|m) ]] || return 0
+      (( _bl_mouse )) || return 0
+      fields=("${(@s:;:)report}")
+      b=$fields[1] x=$fields[2] y=$fields[3]
+      button=$(( b & 3 )) move=$(( b & 32 )) wheel=$(( b & 64 ))
+      if [[ $ch == M ]] && (( !move && !wheel )); then down=1; fi
+      [[ $_bl_cfg[mouse-debug] == true ]] && _bl_debug_text="mouse $b @ $x,$y $ch · line $_bl_origin_row"
+      (( x <= COLUMNS && y <= LINES )) || return 0
+      _bl_activity
+      _bl_cells "$#BUFFER"
+      last=$reply[2]
+      if (( ! _bl_origin_row )); then
+        # No CPR response (some multiplexers). Anchor the first click, but
+        # ignore passive motion until a row is known.
+        (( move && _bl_drag < 0 )) && return 0
+        _bl_origin_row=$y
+      fi
+      row=$(( y-_bl_origin_row+1 ))
+      if (( _bl_popup )); then
+        if (( down && button == 0 && row == last+1 )); then
+          if (( x <= 6 )); then _bl_action copyTarget
+          elif (( x <= 12 )); then _bl_action cutSelection
+          elif (( x <= 20 )); then _bl_action pasteSystemClipboard
+          elif (( x <= 33 )); then _bl_action selectAll
+          elif (( x <= 40 )); then _bl_action undo
+          elif (( x <= 47 )); then _bl_action redo
+          else _bl_tutorial=1; fi
+        fi
+        if (( down || wheel )); then _bl_popup=0; fi
+        return 0
+      fi
+      if (( row == last+2 )); then
+        if [[ $_bl_menu_mode == ask ]]; then
+          _bl_pointer pointer
+          if (( x <= 7 )); then _bl_answer=1
+          elif (( x <= 14 )); then _bl_answer=2
+          elif (( x <= 23 )); then _bl_answer=3
+          else return 0; fi
+          if (( down && button == 0 )); then _bl_generate; fi
+          return 0
+        elif [[ -n $_bl_tutorial && $_bl_menu_mode != menu ]]; then
+          _bl_pointer pointer
+          if (( down && button == 0 )); then
+            if (( x <= 11 )); then _bl_tutorial_go -1
+            elif (( x <= 21 )); then _bl_tutorial_go 1; fi
+          fi
+          return 0
+        fi
+      fi
+      if (( wheel )); then
+        if [[ $_bl_menu_mode == menu && $row -gt $last ]]; then
+          _bl_menu_step "$(( button == 0 ? -_bl_cols : button == 1 ? _bl_cols : button == 2 ? -1 : 1 ))"
+        elif [[ $_bl_cfg[mode] == smart ]]; then
+          _bl_mouse_disable; _bl_mouse_paused=1; _bl_prompt_render; zle reset-prompt
+        fi
+        return 0
+      fi
+      if (( row < 1 )); then
+        if [[ $_bl_cfg[mode] == smart && $down -eq 1 ]]; then
+          _bl_mouse_disable; _bl_mouse_paused=1; _bl_prompt_render; zle reset-prompt
+        fi
+        return 0
+      fi
+      if (( down && button == 2 )); then _bl_popup=1; return 0; fi
+      if (( row > last )) && [[ $_bl_menu_mode == menu ]]; then
+        if (( row == last+_bl_menu_rows+1 && down && button == 0 )); then
+          index=$(( (x-1)*$#_bl_values/COLUMNS + 1 ))
+          _bl_menu_step "$(( index-_bl_selected ))"
+          return 0
+        fi
+        index=$(( _bl_top + (row-last-1)*_bl_cols + (x-1)/_bl_cell_width ))
+        if (( row <= last + _bl_menu_rows && index <= $#_bl_values )); then
+          _bl_pointer pointer
+          if (( down && button == 0 )); then _bl_selected=$index; _bl_menu_accept
+          elif (( move )); then _bl_unpreview; _bl_selected=$index; _bl_preview_choice; fi
+        fi
+        return 0
+      fi
+      local -i left_width=$(( _bl_prompt_cols % COLUMNS ))
+      if (( row == 1 && _bl_drag < 0 && (x <= left_width || x > COLUMNS - _bl_right_cols - 1) )); then
+        if (( x <= left_width )); then
+          _bl_prompt_hit "$(( x + _bl_prompt_cols - left_width ))" 1 "$(( down && button == 0 ))"
+        else _bl_prompt_hit "$x" 0 "$(( down && button == 0 ))"; fi
+        return 0
+      fi
+      _bl_pointer text
+      _bl_cells "$#BUFFER" "$x" "$row"
+      pos=$reply[3]
+      if (( move && button == 0 && _bl_drag >= 0 )) && [[ $_bl_cfg[select-with-mouse] == true ]]; then
+        CURSOR=$pos MARK=$_bl_drag REGION_ACTIVE=$(( pos != _bl_drag ))
+      elif (( move )); then
+        _bl_tip_at "$pos"
+      elif [[ $ch == m ]]; then _bl_drag=-1
+      elif (( down && button == 0 )); then
+        if [[ -n $POSTDISPLAY && $pos == $#BUFFER && $x -ge $reply[1] ]]; then _bl_accept inlineSuggestionAccept
+        else _bl_menu_close; _bl_select_click "$pos"; fi
+      fi
+      return 0
+    }
+    typeset -gi _bl_last_rows=$LINES
+    _bl_resize() {
+      local -i r
+      for (( r=_bl_last_rows+1; r <= LINES && r <= 512; r++ )); do bindkey "^[[${r};" bloodline-position; done
+      case $_bl_cfg[set-resize-logic] in
+        dont-move-cursor) ;;
+        auto-cleared) _bl_origin_row=0; zle .redisplay ;;
+        reflowed-all|reflowed-all-whitespace-trimmed|reflowed-apart-from-cursor)
+          if (( _bl_origin_row > 0 && _bl_last_cols > 0 && COLUMNS > 0 )); then
+            local part=$LBUFFER
+            [[ $_bl_cfg[set-resize-logic] == reflowed-all-whitespace-trimmed ]] && part=${part%%[[:space:]]##}
+            [[ $_bl_cfg[set-resize-logic] == reflowed-apart-from-cursor ]] && part=${part%$'\n'*}
+            local REPLY
+            _bl_width "${part##*$'\n'}"
+            (( _bl_origin_row += (_bl_prompt_cols+REPLY)/_bl_last_cols - (_bl_prompt_cols+REPLY)/COLUMNS ))
+            (( _bl_origin_row < 1 )) && _bl_origin_row=1
+          fi ;;
+        *) _bl_origin_row=0 ;;
+      esac
+      _bl_last_rows=$LINES _bl_last_cols=$COLUMNS _bl_pending_row=0
+      if _bloodline_on BLOODLINE_PROMPT; then _bl_prompt_render; zle reset-prompt; fi
+      _bl_request_position
+      return 0
+    }
+    _bl_mouse_keys() {
+      local -i r
+      zle -N bloodline-mouse _bl_mouse_event
+      zle -N bloodline-position _bl_position
+      zle -N bloodline-focus _bl_focus_event
+      bindkey '^[[<' bloodline-mouse
+      bindkey '^[[I' bloodline-focus
+      bindkey '^[[O' bloodline-focus
+      for (( r=1; r <= LINES && r <= 512; r++ )); do bindkey "^[[${r};" bloodline-position; done
+    }
+"##

@@ -22,6 +22,12 @@ pub struct State {
     /// How many rows the list has to show.
     pub rows: u64,
     pub chosen: Option<str>,
+    pub details: Map<str, str> = Map.new<str, str>(),
+    pub local_entries: Set<str> = Set.new<str>(),
+    pub run: bool = false,
+    pub allow_run: bool = false,
+    pub cancelled: bool = false,
+    pub bindings: Vec<str> = [],
 }
 
 /// Re-ranks the entries for the current query.
@@ -51,6 +57,18 @@ fn move_selection(mut s: State, delta: i64) {
     s.selected = (if cur < 0 { 0 } else if cur > last { last } else { cur }).to_u64()
     if s.selected < s.offset { s.offset = s.selected }
     if s.selected >= s.offset + s.rows { s.offset = s.selected - s.rows + 1 }
+}
+
+fn history_step(mut s: State, delta: i64, same_session: bool) {
+    if !same_session || s.local_entries.len() == 0 { move_selection(mut s, delta); return }
+    let i = s.selected.to_i64() + delta
+    while i >= 0 && i < s.shown.len().to_i64() {
+        if s.local_entries.contains(s.entries[s.shown[i.to_u64()]]) {
+            move_selection(mut s, i - s.selected.to_i64())
+            return
+        }
+        i += delta
+    }
 }
 
 fn accept(mut s: State) {
@@ -97,19 +115,28 @@ fn on_event(mut s: State, ev: terminal.Event, raw: [u8]) -> tui.Action {
     match ev {
         .Key { code, mods, kind, .. } => {
             if kind == terminal.KEY_RELEASE { return .None }
+            if picker_binding(mut s, code, mods) is .Some(action) { return action }
             let ctrl = (mods & terminal.MOD_CTRL) != 0u8
             let alt = (mods & terminal.MOD_ALT) != 0u8
             if code == terminal.KEY_ENTER {
+                s.run = s.allow_run && (alt || ctrl)
                 accept(mut s)
                 return .Quit
             }
-            if code == terminal.KEY_ESCAPE || (ctrl && (code == 99u32 || code == 103u32)) { return .Quit }
-            if code == terminal.KEY_UP || (ctrl && code == 112u32) {
-                move_selection(mut s, -1)
+            if (ctrl || alt) && code == 114u32 { return .Quit }
+            if code == terminal.KEY_TAB {
+                move_selection(mut s, if (mods & terminal.MOD_SHIFT) != 0u8 { -1 } else { 1 })
                 return .Redraw
             }
-            if code == terminal.KEY_DOWN || (ctrl && code == 110u32) {
-                move_selection(mut s, 1)
+            if code == terminal.KEY_HOME { move_selection(mut s, -1000); return .Redraw }
+            if code == terminal.KEY_END { move_selection(mut s, 1000); return .Redraw }
+            if code == terminal.KEY_ESCAPE || (ctrl && (code == 99u32 || code == 103u32)) { return .Quit }
+            if code == terminal.KEY_UP || (ctrl && code == 112u32) {
+                history_step(mut s, -1, alt)
+                return .Redraw
+            }
+            if code == terminal.KEY_DOWN || (ctrl && (code == 110u32 || code == 115u32)) {
+                history_step(mut s, 1, alt)
                 return .Redraw
             }
             if code == terminal.KEY_PAGE_UP {
@@ -130,10 +157,24 @@ fn on_event(mut s: State, ev: terminal.Event, raw: [u8]) -> tui.Action {
                 rerank(mut s)
                 return .Redraw
             }
-            if !ctrl && !alt && code >= 32u32 && code != 127u32 && code < 0xE000u32 {
+            if !ctrl && !alt && code >= 32u32 && code != 127u32 && (code < 0xE000u32 || (code > 0xF8FFu32 && code <= 0x10FFFFu32)) {
                 push_scalar(mut s.query, code)
                 rerank(mut s)
                 return .Redraw
+            }
+            .None
+        }
+        .Mouse { kind, row, .. } => {
+            if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+                move_selection(mut s, if kind == terminal.MOUSE_SCROLL_UP { -1 } else { 1 })
+                return .Redraw
+            }
+            if kind == terminal.MOUSE_MOVE && row >= 2u32 {
+                let at = row.to_u64() - 2
+                if at < s.rows && s.offset + at < s.shown.len() && s.selected != s.offset + at {
+                    s.selected = s.offset + at
+                    return .Redraw
+                }
             }
             .None
         }
@@ -161,12 +202,51 @@ fn on(mut s: State, msg: Msg) -> tui.Action {
     }
 }
 
+// Group adjacent bytes with the same style. Fuzzy positions are byte
+// offsets, so only split at a UTF-8 scalar boundary.
+fn draw_match(mut v: tui.View<Msg>, text: str, query: str, selected: bool) {
+    if query.is_empty() || text.len() > 16384 {
+        v.text_untrusted(text, .{ width: .Fill, reverse: selected })
+        return
+    }
+    let m = fuzzy.Matcher.new(.Smart)
+    let matches = Set.new<u64>()
+    for term in fuzzy.parse_terms(query, .Fuzzy) {
+        if term.negate { continue }
+        if m.match_indices(term.text, text) is .Some(hit) {
+            for pos in hit.positions { matches.insert(text.floor_char_boundary(pos)) }
+        }
+    }
+    v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+        let start: u64 = 0
+        let active = matches.contains(0)
+        let spans: u64 = 0
+        for i in 1..text.len() {
+            if !text.is_char_boundary(i) || matches.contains(i) == active { continue }
+            v.text_untrusted(text[start..i], .{ bold: active, underline: active, reverse: selected })
+            active = !active
+            start = i
+            spans += 1
+            if spans == 64 { break }
+        }
+        v.text_untrusted(text[start..], .{ width: .Fill, bold: active, underline: active, reverse: selected })
+    }
+}
+
 fn draw(mut s: State, mut v: tui.View<Msg>) {
     let height = v.height()
-    s.rows = if height > 3 { (height - 3).to_u64() } else { 1 }
+    let meta = if s.selected < s.shown.len() { s.details.get(s.entries[s.shown[s.selected]]) ?? "" } else { "" }
+    let preview: Vec<str> = if s.selected < s.shown.len() && height >= 10u16 && s.entries[s.shown[s.selected]].contains("\n") {
+        let entry = s.entries[s.shown[s.selected]]
+        let excerpt = entry[..entry.floor_char_boundary(std.num.min(entry.len(), 4096))].clone().lines()
+        excerpt.slice(0, std.num.min(excerpt.len(), 4))
+    } else { [] }
+    let extra: u16 = preview.len().to_u16() + (if meta.is_empty() { 3u16 } else { 4u16 })
+    s.rows = if height > extra { (height - extra).to_u64() } else { 1 }
+    move_selection(mut s, 0)
     v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
         v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
-            v.text("> ", .{ bold: true })
+            v.text(if s.cancelled { "cancelled > " } else { "> " }, .{ bold: true })
             v.text_untrusted(s.query, .{})
             v.spacer(.Fill, .Hug)
             v.text("${s.shown.len()}/${s.entries.len()}", .{ dim: true })
@@ -174,30 +254,53 @@ fn draw(mut s: State, mut v: tui.View<Msg>) {
         v.divider(.{})
         v.scroll("list", width: .Fill, height: .Fill, offset_y: s.offset.to_u32(), scrollbar: true) { mut v =>
             let end = if s.offset + s.rows < s.shown.len() { s.offset + s.rows } else { s.shown.len() }
+            // Preserve the full scroll geometry while materialising only
+            // visible rows. Without the leading spacer the offset is applied twice.
+            if s.offset > 0 { v.spacer(.Fill, .fixed(s.offset.to_u16())) }
             for i in s.offset..end {
                 v.indexed(i) { mut v =>
                     let text = s.entries[s.shown[i]].replace("\n", " ↵ ")
-                    v.text_untrusted(text, .{ width: .Fill, reverse: i == s.selected })
+                    draw_match(mut v, text, s.query, i == s.selected)
                     v.on_click(Msg.Pick { index: i })
                 }
             }
+            if end < s.shown.len() { v.spacer(.Fill, .fixed((s.shown.len() - end).to_u16())) }
         }
-        v.text("enter select · esc cancel · ^N/^P move", .{ dim: true })
+        for line in preview {
+            v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+                v.text("│ ", .{ dim: true })
+                v.text_untrusted(line, .{ width: .Fill })
+            }
+        }
+        if !meta.is_empty() { v.text_untrusted(meta, .{ dim: true }) }
+        let hint = if s.allow_run { "enter edit · alt-enter run · esc cancel · ^N/^P move" } else { "enter select · esc cancel · ^N/^P move" }
+        v.text(hint, .{ dim: true })
     }
 }
 
 /// Shows the picker over `entries` (newest first) and returns the chosen command, or
 /// `.None` when the user cancelled.
-pub fn pick(move entries: Vec<str>, move query: str) -> Option<str> needs { std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+fn pick_history(move entries: Vec<str>, move query: str, items: [HistoryItem], a: Args) -> Option<str> needs { std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     // Terminal capabilities come from the environment: probing would make every
     // invocation wait for replies that a shell pipeline or a slow terminal may never send.
-    let config = tui.RunConfig { title: "bloodline history", probes: false }
-    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let config = tui.RunConfig { title: "bloodline history", probes: false,
+        mouse: !a.has("no-mouse"), kitty: !a.has("no-kitty") }
+    let theme = if a.has("light") { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let rt = tui.Runtime.new<Msg>(80, 24, theme, terminal.caps_from_env(), config)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<Msg>(16)
     defer std.sync.Channel.release(inbox)
     let state = State { entries, query, shown: [], selected: 0, offset: 0, rows: 1, chosen: .None }
+    state.bindings = a.values("binding")
+    state.cancelled = a.has("no-file")
+    state.allow_run = a.has("allow-run")
+    if !a.has("no-metadata") { state.details = journal_details(items) }
+    if a.value("session") is .Some(session) {
+        for item in items {
+            if item.sesh == session { state.local_entries.insert(item.cmd.clone()) }
+        }
+    }
     rerank(mut state)
     let status = tui.run(
         mut rt,
@@ -210,5 +313,14 @@ pub fn pick(move entries: Vec<str>, move query: str) -> Option<str> needs { std.
         { mut s, ev, raw => on_event(mut s, ev, raw) },
     )
     if status != 0 { return .None }
+    if state.allow_run && state.chosen is .Some(line) {
+        let verb = if state.run { "run" } else { "edit" }
+        return .Some("$verb\n$line")
+    }
     state.chosen
+}
+
+/// The standalone picker returns only the literal command.
+pub fn pick(move entries: Vec<str>, move query: str) -> Option<str> needs { std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    pick_history(move entries, move query, [], Args { opts: [], rest: [] })
 }

@@ -1,0 +1,48 @@
+namespace bloodline
+
+test "journal joins overlapping sessions and ignores a torn tail" {
+    let a = HistoryItem { id: "a", ts: 10, cmd: "echo '你好'\ntrue", cwd: "/a", sesh: "A" }
+    let b = HistoryItem { id: "b", ts: 20, cmd: "git status", cwd: "/b", sesh: "B" }
+    let data = start_record(a)
+    data.push("not JSON\n")
+    data.push(start_record(b))
+    data.push(end_record("absent", 42, 1, "1"))
+    data.push(end_record("b", 50, 0, "1 0"))
+    data.push(end_record("a", 51, 2, "2"))
+    data.push("{\"type\":\"start\",\"cmd\":\"uncommitted\"}")
+    let result = journal_parse(std.bytes.of_str(data))
+    assert result.len() == 2
+    assert result[0].cmd == a.cmd && result[0].duration == 41 && result[0].es == 2
+    assert result[1].cmd == b.cmd && result[1].duration == 30 && result[1].ps == "1 0"
+}
+
+test "journal cwd preference applies only in the requested window" {
+    let items = [HistoryItem { cmd: "git add", cwd: "/a" }, HistoryItem { cmd: "git log", cwd: "/b" }, HistoryItem { cmd: "cd ..", cwd: "/a" }]
+    assert suggest("git", journal_candidates(items, "/a", 3), []) == " add"
+    assert suggest("git", journal_candidates(items, "/a", 2), []) == " log"
+    assert suggest("git", journal_candidates(items, "", 10), []) == " log"
+}
+
+test "import shell timestamps, UTF-8 and continuations" {
+    let src = ": 1700000001:2;echo 你好\\\nthere\n#1700000005\nls\n"
+    let items = shell_import(std.bytes.of_str(src))
+    assert items.len() == 2
+    assert items[0].cmd == "echo 你好\nthere"
+    assert items[0].ts == 1700000001000000000 && items[0].duration == 2000000000
+    assert items[1].cmd == "ls" && items[1].ts == 1700000005000000000
+    assert shell_import(metafy(src))[0].cmd == items[0].cmd
+    assert parse_count("999999999999999999999") == std.u64.MAX
+}
+
+test "history picker keeps the exact selected multiline command" {
+    let s = sample()
+    s.entries[0] = "echo 文\ntrue"
+    s.query = "文"
+    rerank(mut s)
+    let app = tui.TestApp.new<Msg>(60, 10)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("echo 文")
+    s.allow_run = true
+    assert on_event(mut s, key(terminal.KEY_ENTER, terminal.MOD_ALT), b"") == .Quit
+    assert s.run && s.chosen == .Some("echo 文\ntrue")
+}

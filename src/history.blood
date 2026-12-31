@@ -94,7 +94,7 @@ fn picker_history(raw: [u8]) -> Vec<str> {
 /// extended one (`: <time>:<elapsed>;<command>` per entry) and the plain one (one entry
 /// per line). A backslash before a newline continues the entry, the way zsh writes it.
 pub fn parse(raw: [u8]) -> Vec<str> {
-    let b = unmetafy(raw)
+    let b = try { std.bytes.validate_utf8(raw)?; raw.to_vec() } catch { std.Malformed { .. } => unmetafy(raw) }
     let n = b.len()
     let extended = is_extended(b)
     let out: Vec<str> = []
@@ -194,7 +194,8 @@ fn has_newline(raw: [u8], from: u64, to: u64) -> bool {
 pub fn suggest_in(raw: [u8], prefix: str) -> str {
     let n = raw.len()
     if n == 0 || prefix.is_empty() { return "" }
-    let want = metafy(prefix)
+    let plain = (try std.bytes.validate_utf8(raw)).is_ok()
+    let want = if plain { std.bytes.of_str(prefix) } else { metafy(prefix) }
     let extended = is_extended(raw)
     // `start`/`end` bound the entry under inspection; `end` is one past its closing newline.
     loop (start: u64 = n, end: u64 = n) {
@@ -214,6 +215,7 @@ pub fn suggest_in(raw: [u8], prefix: str) -> str {
         let s = if found { k + 1 } else { 0 }
         let from = s + (if extended { extended_prefix_len(raw, s) } else { 0 })
         if text_end > from + want.len() && starts_with(raw, from, text_end, want) && !has_newline(raw, from, text_end) {
+            if plain { break std.text.from_utf8_lossy(raw[from + want.len()..text_end]) }
             break std.text.from_utf8_lossy(unmetafy(raw[from + want.len()..text_end]))
         }
         continue(s, s)

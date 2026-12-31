@@ -1,0 +1,60 @@
+namespace bloodline
+
+fn has_token(line: str, category: Kind, token: str) -> bool {
+    for span in lex(line, []) {
+        if span.kind == category && line[span.start..span.end] == token { return true }
+    }
+    false
+}
+
+test "comments and heredocs stop before the next command" {
+    let text = "cat <<EOF # here\nnot-a-command $$HOME\nEOF\nprintf ok"
+    assert has_token(text, .Comment, "# here")
+    assert has_token(text, .Quoted, "not-a-command $$HOME\n")
+    assert has_token(text, .Parameter, "$$HOME")
+    assert !has_token(text, .Command, "not-a-command")
+    assert has_token(text, .Builtin, "printf")
+    let quoted = "cat <<-'END'\n\t$$USER\n\tEND\necho after"
+    assert !has_token(quoted, .Parameter, "$$USER")
+    assert has_token(quoted, .Builtin, "echo")
+}
+
+test "case arms, extended globs and loop lists are not commands" {
+    let arms = "case $$value in\n  foo|bar) echo first ;;\n  *) printf last ;;\nesac"
+    assert has_token(arms, .Glob, "foo|bar)")
+    assert has_token(arms, .Builtin, "echo")
+    assert has_token(arms, .Reserved, "esac")
+    assert has_token(arms, .Builtin, "printf")
+    assert has_token("echo @(abc|def)", .Glob, "@(abc|def)")
+    let list = "for f in a b; do cat $$f; done"
+    assert has_token(list, .Reserved, "in") && has_token(list, .Command, "cat")
+    assert !has_token(list, .Command, "a")
+    assert !has_token("echo done", .Reserved, "done")
+}
+
+test "matched delimiters retain character coordinates and ignore comments and quotes" {
+    let s = "中 ([x]) '(a)' # [b]"
+    let specs = ""
+    let found = bracket_layout(s, lex(s, []), ["a", "b"], mut specs)
+    assert found == "3 5 5 3 2 6 6 2"
+    assert specs == "3 4 b\n5 6 b\n2 3 a\n6 7 a\n"
+    assert bracket_layout("echo \\(x\\)", [], [], mut specs) == ""
+}
+
+test "parameter resolution leaves complex expansions and literal values intact" {
+    let text = "echo '$$a' \"$$b\" $$HOME $${missing} $${out:-ok}"
+    let spans = lex(text, [])
+    let names = Set.new<str>()
+    names.insert("HOME")
+    resolve_parameters(text, mut spans, names)
+    let unresolved: Vec<str> = []
+    for s in spans {
+        if s.kind == .Unset { unresolved.push(text[s.start..s.end].clone()) }
+    }
+    assert unresolved == ["$$b", "$${missing}"]
+}
+
+test "a partially typed case bracket always advances" {
+    assert has_token("case x in [", .Glob, "[")
+    assert has_token("case x in []) echo one ;; esac", .Builtin, "echo")
+}

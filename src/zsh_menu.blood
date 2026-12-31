@@ -1,0 +1,636 @@
+namespace bloodline
+
+const ZSH_MENU: str = r##"
+    # The input buffer is the authority. Never evaluate a word from the line or
+    # source a completion cache. Quote only at the point where a choice is inserted.
+    typeset -ga _bl_words _bl_values _bl_desc _bl_kinds _bl_native _bl_scope
+    typeset -g _bl_param='' _bl_command_name='' _bl_query='' _bl_quote='' _bl_menu_line='' _bl_before='' _bl_after=''
+    typeset -g _bl_preview='' _bl_menu_mode='' _bl_auto_tail='' _bl_dismiss='' _bl_notice=''
+    typeset -gi _bl_refilter=0 _bl_filtering=0
+    typeset -gi _bl_selected=0 _bl_point=0 _bl_top=1 _bl_cols=1 _bl_auto_fd=-1 _bl_gen_fd=-1
+    typeset -gi _bl_answer=1 _bl_menu_trigger=0 _bl_preview_point=0 _bl_animated=0
+    typeset -g _bl_task_line='' _bl_generation='' _bl_previous=''
+    typeset -gA _bl_ls
+    _bl_ls_parse() {
+      local pair
+      for pair in ${(s.:.)LS_COLORS}; do
+        [[ ${pair#*=} == [0-9\;]## && $pair == ?*=* ]] && _bl_ls[${pair%%=*}]=${pair#*=}
+      done
+      return 0
+    }
+    _bl_ls_parse
+
+    _bl_context() {
+      emulate -L zsh
+      setopt extendedglob nonomatch
+      local line=$LBUFFER raw word sub alias_name
+      local -a tokens expanded
+      local -i n start=1 closed_quote=0
+      _bl_quote='' _bl_scope=() _bl_point=$CURSOR _bl_menu_line=$BUFFER
+      _bl_before=$LBUFFER _bl_after=$RBUFFER _bl_command_name='' _bl_previous=''
+      # (z) tokenises without expanding anything. Descend into an unfinished
+      # command, process substitution or subshell before looking for the command.
+      repeat 12; do
+        tokens=("${(@z)line}")
+        sub=$tokens[-1]
+        if [[ $sub == *'('* && $sub != *')' && $sub != [@+?\!\*]'('* ]]; then
+          case $sub in
+            *'$('*|*'<('*|*'>'*'('*|'('*) line=${sub#*'('}; continue ;;
+          esac
+        fi
+        break
+      done
+      for (( n=1; n <= $#tokens; n++ )); do
+        case $tokens[$n] in ';'|'&'|'&&'|'||'|'|'|'|&'|$'\n') start=$(( n + 1 )) ;; esac
+      done
+      tokens=("${(@)tokens[start,-1]}")
+      raw=$tokens[-1]
+      if [[ -n $raw && $LBUFFER == *"$raw" ]]; then
+        tokens[-1]=()
+      else
+        raw=''
+      fi
+      if [[ $raw == --[a-zA-Z0-9_-]##=* ]]; then
+        _bl_previous=${raw%%=*}
+        raw=${raw#*=}
+      fi
+      _bl_before=${LBUFFER%"$raw"}
+      if [[ $raw[1] == (\'|\") ]]; then
+        _bl_quote=$raw[1]
+        raw=$raw[2,-1]
+        if [[ $raw[-1] == "$_bl_quote" ]]; then raw=$raw[1,-2]; closed_quote=1; fi
+      fi
+      _bl_param=''
+      if [[ $_bl_quote != "'" && $raw == (\$|\$\{)[a-zA-Z_0-9]# ]]; then
+        _bl_param='$'
+        [[ $raw[2] == '{' ]] && _bl_param='${'
+        _bl_before+="$_bl_quote$_bl_param"
+        raw=$raw[$#_bl_param+1,-1]
+        _bl_quote=''
+      fi
+      _bl_query=${(Q)raw}
+      # Replace the rest of the current component, preserving the next
+      # argument, path segment and any closing delimiter. The original
+      # right-side text stays in _bl_menu_line for Escape and further edits.
+      if [[ -n $_bl_query && -n $RBUFFER ]] && (( ! closed_quote )); then
+        local ch
+        for (( n=1; n <= $#RBUFFER; n++ )); do
+          ch=$RBUFFER[n]
+          [[ $ch == / || $ch == "$_bl_quote" ]] && break
+          if [[ -n $_bl_param && $ch != [a-zA-Z_0-9] ]]; then break; fi
+          if [[ -z $_bl_quote && $ch == [[:space:]\;\|\&\<\>\(\)\[\]\{\}\"\'\$] ]]; then break; fi
+          if [[ $ch == \\ && $_bl_quote != "'" ]]; then (( n++ )); fi
+        done
+        _bl_after=$RBUFFER[n,-1]
+      fi
+      while (( $#tokens )) && [[ $tokens[1] == ([a-zA-Z_][a-zA-Z_0-9]#=*|command|builtin|noglob|nocorrect|sudo|env|time) ]]; do
+        tokens[1]=()
+      done
+      repeat 8; do
+        (( $#tokens )) || break
+        alias_name=$tokens[1]
+        [[ -n $alias_name && -n $aliases[$alias_name] ]] || break
+        expanded=("${(@z)aliases[$alias_name]}")
+        tokens=("${expanded[@]}" "${(@)tokens[2,-1]}")
+        [[ $alias_name == "$tokens[1]" ]] && break
+      done
+      _bl_words=("${(@Q)tokens}")
+      _bl_command_name=$_bl_words[1]
+      if (( $#_bl_words > 1 )) && [[ -z $_bl_previous ]]; then _bl_previous=$_bl_words[-1]; fi
+      for word in "${(@)_bl_words[2,-1]}"; do
+        [[ $word == [a-zA-Z0-9_][a-zA-Z0-9_+.-]# ]] || break
+        _bl_scope+=("$word")
+        (( $#_bl_scope < 8 )) || break
+      done
+    }
+
+    # Capture compinit results in a subshell. compadd -A observes the matches
+    # after compinit's prefix handling, without installing any of them in ZLE.
+    # -D filters the -d display array in lockstep with -A. Only dereference
+    # plain identifiers. An array subscript could contain shell code.
+    _bl_capture_matches() {
+      local -a results
+      results=("${(@f)$(
+        (
+          function compadd {
+            local -a _bl_found _bl_display
+            local _bl_val _bl_note _bl_var _bl_suffix=''
+            local -i _bl_i
+            for (( _bl_i=1; _bl_i <= $#; _bl_i++ )); do
+              case ${argv[_bl_i]} in
+                -|--) break ;;
+                -O|-A|-D) builtin compadd "$@"; return ;;
+                -d)
+                  _bl_var=$argv[_bl_i+1]
+                  if [[ -n $_bl_var && $_bl_var != [0-9]* && $_bl_var != *[^a-zA-Z_0-9]* ]]; then
+                    _bl_display=("${(@P)_bl_var}")
+                  elif [[ $_bl_var == '('*')' ]]; then
+                    _bl_display=("${(@Q)${(z)_bl_var[2,-2]}}")
+                  fi ;;
+                -S) [[ $argv[_bl_i+1] == (=|/|:) ]] && _bl_suffix=$argv[_bl_i+1] ;;
+                -*S=) _bl_suffix='=' ;;
+              esac
+            done
+            builtin compadd -A _bl_found -D _bl_display "$@" 2>/dev/null
+            for (( _bl_i=1; _bl_i <= $#_bl_found && _bl_i <= 1024; _bl_i++ )); do
+              _bl_val=$_bl_found[_bl_i]
+              [[ -n $_bl_val && $_bl_val != *$'\n'* ]] || continue
+              _bl_note=$_bl_display[_bl_i]
+              _bl_note=${_bl_note#"$_bl_val"}
+              _bl_note=${_bl_note#"${_bl_note%%[^[:blank:]-]*}"}
+              [[ -n $_bl_suffix && $_bl_val != *"$_bl_suffix" ]] && _bl_val+=$_bl_suffix
+              [[ -n $_bl_note ]] && _bl_val+=$'\t'${_bl_note//$'\n'/ }
+              print -r -- "$_bl_val" >&3
+            done
+            (( $#_bl_found ))
+          }
+          local curcontext=bloodline-gather:::
+          _main_complete
+        ) 3>&1 >/dev/null 2>/dev/null
+      )}")
+      _bl_native=("${(@)results:#}")
+    }
+    _bl_collect_native() {
+      # Fork while the completion parameters are in scope. Slow functions
+      # can finish in the child without holding up the next keystroke.
+      exec {_bl_auto_fd}< <(
+        _bl_capture_matches </dev/null
+        _bl_produce 2>/dev/null
+      )
+      compstate[insert]=''
+      compstate[list]=''
+      return 0
+    }
+    zle -C bloodline-gather complete-word _bl_collect_native
+    zstyle ':completion:bloodline-gather:*' matcher-list 'm:{a-zA-Z}={A-Za-z}' 'm:{a-zA-Z}={A-Za-z} r:|?=** l:|?=**'
+
+    _bl_choice_args() {
+      reply=(--records --query "$_bl_query" --fuzzy-mode "$_bl_cfg[fuzzy-mode]" --sort-order "$_bl_cfg[sort-order]" --limit 256)
+    }
+    _bl_produce() {
+      emulate -L zsh
+      setopt extendedglob
+      local prog=$_bl_command_name q=$_bl_query data value cache=$_bl_cfg[flycomp-output]
+      local -a reply args names flags
+      _bl_choice_args; args=("${reply[@]}")
+      if [[ -n $_bl_param ]]; then
+        local -a params
+        params=("${(@k)parameters}")
+        print -rl -- "${(@)params:#(_bl_*|_bloodline_*)}" | command "$_bloodline_bin" complete rank "${args[@]}"
+        return
+      elif [[ $q == '~'* && $q != */* ]]; then
+        command "$_bloodline_bin" complete users "${args[@]}"
+        return
+      elif [[ $q == *@* && $q != *'('* || $prog == (ssh|scp|sftp) && $q != (*/*|-*) ]]; then
+        command "$_bloodline_bin" complete hosts "${args[@]}"
+        return
+      fi
+      if [[ -z $prog && $q != */* && $q != .* && $q != '~'* ]]; then
+        [[ -n $q ]] || return 0
+        names=(${(k)aliases} ${(k)builtins} ${${(k)functions}:#_*} ${(k)commands})
+        print -rl -- "${names[@]}" | command "$_bloodline_bin" complete rank "${args[@]}"
+        return
+      fi
+      if [[ $prog == bloodline ]]; then
+        _bl_command_candidates
+        if (( $#reply )); then
+          print -rl -- "${reply[@]}" | command "$_bloodline_bin" complete rank "${args[@]}"
+          return
+        fi
+      fi
+      if [[ $prog == [a-zA-Z0-9_][a-zA-Z0-9_.+-]# && -f $cache/$prog.json ]]; then
+        data=$(command "$_bloodline_bin" complete list "${args[@]}" --cache-dir "$cache" --previous "$_bl_previous" -- "$prog" "${_bl_scope[@]}")
+        [[ -n $data ]] && print -r -- "$data"
+      fi
+      if [[ $prog == git && $_bl_words[2] == (checkout|switch|restore|merge|rebase|log|show|diff|branch|reset|stash|cherry-pick|revert|tag|push|pull) && $q != -* ]]; then
+        [[ $_bl_cfg[git-ref-mtime] == false ]] && flags+=(--no-mtime)
+        command "$_bloodline_bin" complete git "${args[@]}" "${flags[@]}"
+        flags=()
+      fi
+      if (( $#_bl_native )); then
+        print -rl -- "${_bl_native[@]}" | command "$_bloodline_bin" complete rank "${args[@]}"
+      fi
+      if [[ $prog == git && $#_bl_words == 1 && $q != -* && $#_bl_native == 0 ]]; then
+        print -rl -- add branch checkout cherry-pick clone commit diff fetch init log merge pull push rebase remote reset restore show stash status switch tag |
+          command "$_bloodline_bin" complete rank "${args[@]}"
+      fi
+      if [[ $q != -* && ( -n $q || -z $data ) ]]; then
+        [[ $prog == (cd|pushd|rmdir) ]] && flags+=(--directories)
+        [[ -z $prog ]] && flags+=(--executables)
+        [[ $_bl_dotglob == on ]] && flags+=(--dotglob)
+        [[ $_bl_caseglob == off ]] && flags+=(--nocaseglob)
+        command "$_bloodline_bin" complete paths "${args[@]}" "${flags[@]}"
+      fi
+      return 0
+    }
+
+    _bl_insert_word() {
+      local value=$1
+      case $_bl_quote in
+        "'") REPLY=${(qq)value} ;;
+        '"') REPLY=${(qqq)value} ;;
+        *)
+          REPLY=${(q)value}
+          [[ $value == '~/'* && $_bl_query == '~/'* ]] && REPLY=$REPLY[2,-1] ;;
+      esac
+      if [[ -n $_bl_quote && ( $_bl_after[1] == "$_bl_quote" || $value == */ ) ]]; then REPLY=$REPLY[1,-2]; fi
+      return 0
+    }
+    _bl_unpreview() {
+      if [[ -n $_bl_preview ]]; then
+        if [[ $BUFFER == "$_bl_preview" ]]; then
+          BUFFER=$_bl_menu_line
+          CURSOR=$_bl_point
+        elif [[ $BUFFER == "$_bl_preview[1,_bl_preview_point]"*"$_bl_after" ]]; then
+          # Native self-insert and bracketed paste can run between two redrawing
+          # widgets. Apply their insertion to the query, not the preview.
+          local added=${BUFFER#"$_bl_preview[1,_bl_preview_point]"}
+          added=${added%"$_bl_after"}
+          BUFFER="$_bl_menu_line[1,_bl_point]$added$_bl_menu_line[_bl_point+1,-1]"
+          CURSOR=$(( _bl_point + $#added ))
+        fi
+        _bl_preview=''
+      fi
+    }
+    _bl_menu_close() {
+      _bl_unpreview
+      (( _bl_auto_fd >= 0 )) && _bl_close_fd "$_bl_auto_fd"
+      (( _bl_gen_fd >= 0 )) && _bl_close_fd "$_bl_gen_fd"
+      _bl_auto_fd=-1 _bl_gen_fd=-1 _bl_filtering=0
+      _bl_menu_mode='' _bl_auto_tail='' _bl_selected=0 _bl_animated=0 _bl_menu_trigger=0
+      _bl_values=() _bl_desc=() _bl_kinds=() _bl_native=()
+      _bl_notice=''
+      return 0
+    }
+    _bl_preview_choice() {
+      (( _bl_selected && _bl_selected <= $#_bl_values )) || return 0
+      [[ $_bl_cfg[inline-preview] == true ]] || return 0
+      local REPLY
+      _bl_insert_word "$_bl_values[_bl_selected]"
+      local changed="$_bl_before$REPLY"
+      # Prefix previews can stay in POSTDISPLAY. A fuzzy replacement has
+      # a reversible snapshot, restored before navigation, editing or dismissal.
+      if [[ -z $_bl_after && $changed == "$_bl_menu_line"* ]]; then
+        _bl_auto_tail=${changed#"$_bl_menu_line"}
+      else
+        _bl_preview="$changed$_bl_after"
+        _bl_preview_point=$#changed
+        BUFFER=$_bl_preview
+        CURSOR=$_bl_preview_point
+      fi
+    }
+    _bl_menu_step() {
+      (( $#_bl_values )) || return 0
+      _bl_unpreview
+      _bl_menu_mode=menu _bl_filtering=0
+      if (( _bl_selected == 0 && $1 < 0 )); then _bl_selected=$#_bl_values
+      else (( _bl_selected = ((_bl_selected - 1 + $1) % $#_bl_values + $#_bl_values) % $#_bl_values + 1 )); fi
+      _bl_auto_tail=''
+      _bl_preview_choice
+      return 0
+    }
+    _bl_menu_accept() {
+      (( $#_bl_values )) || return 1
+      _bl_unpreview
+      local -i index=${_bl_selected:-1}
+      (( index )) || index=1
+      local value=$_bl_values[index] REPLY text ending=$_bl_after
+      if [[ $1 == all ]]; then
+        local -a parts
+        for value in "${_bl_values[@]}"; do parts+=("${(q)value}"); done
+        text="${(j: :)parts}"
+        if [[ -n $_bl_quote && $ending[1] == "$_bl_quote" ]]; then ending=$ending[2,-1]; fi
+      else
+        _bl_insert_word "$value"
+        text=$REPLY
+        if [[ -n $_bl_quote && $ending[1] == "$_bl_quote" && $value != */ ]]; then
+          text+=$_bl_quote
+          ending=$ending[2,-1]
+        fi
+      fi
+      if [[ $value == */ && $ending[1] == / ]]; then ending=$ending[2,-1]; fi
+      if [[ $_bl_param == '${' && -z $ending ]]; then text+='}'; fi
+      [[ -z $ending && $value != (*/|*=|*:) ]] && text+=' '
+      _bl_menu_close
+      BUFFER="$_bl_before$text$ending"
+      CURSOR=$(( $#_bl_before + $#text ))
+      POSTDISPLAY=''
+      REGION_ACTIVE=0
+      _bl_dismiss=$BUFFER
+      [[ $_bl_tutorial == 3 ]] && _bl_tutorial=4
+      return 0
+    }
+    _bl_menu_populate() {
+      local -a rows
+      local -A seen
+      local row word kind description REPLY
+      rows=("${(@f)1}")
+      _bl_values=() _bl_kinds=() _bl_desc=() _bl_top=1 _bl_selected=0 _bl_animated=0
+      for row in "${rows[@]}"; do
+        [[ $row == *$'\t'* ]] || continue
+        kind=${row%%$'\t'*}
+        row=${row#*$'\t'}
+        word=${row%%$'\t'*}
+        [[ -n $word && -z $seen[$word] ]] || continue
+        seen[$word]=1
+        description=''
+        if [[ $row == *$'\t'* ]]; then description=${row#*$'\t'}; fi
+        [[ $description == *$'\t'* ]] && _bl_animated=1
+        _bl_values+=("$word")
+        _bl_kinds+=("$kind")
+        _bl_desc+=("$description")
+        (( $#_bl_values >= 256 )) && break
+      done
+      _bl_auto_tail=''
+      if (( $#_bl_values == 0 )); then
+        _bl_menu_mode=''
+        if (( _bl_menu_trigger )); then
+          _bl_menu_mode=empty
+          _bl_notice='No completions · Shift+Tab to generate'
+        fi
+        return 0
+      fi
+      if (( _bl_menu_trigger )); then
+        _bl_menu_mode=menu
+        (( _bl_filtering )) || _bl_menu_step 1
+      else
+        if [[ $_bl_cfg[auto-suggest] == true ]]; then _bl_menu_mode=menu; else _bl_menu_mode=background; fi
+        if [[ $_bl_cfg[auto-suggest-inline] == true && -n $_bl_query && -z $_bl_after ]]; then
+          _bl_insert_word "$_bl_values[1]"
+          if [[ $_bl_before$REPLY == "$_bl_menu_line"* ]]; then
+            _bl_auto_tail=${REPLY#"${_bl_menu_line#"$_bl_before"}"}
+          fi
+        fi
+      fi
+      (( _bl_animated )) && _bl_schedule
+      return 0
+    }
+
+    typeset -gF 6 _bl_menu_started=0
+    _bl_auto_ready() {
+      [[ $1 == $_bl_auto_fd ]] || return 0
+      local REPLY
+      _bl_read_fd "$1" 1048576 || return 0
+      _bl_auto_fd=-1
+      if [[ $BUFFER == "$_bl_task_line" && $CURSOR -eq $_bl_point && $_bl_menu_mode == waiting ]]; then
+        _bl_menu_populate "$REPLY"
+        _bl_measure completion "$_bl_menu_started"
+        _bloodline_redraw
+        zle -R
+      fi
+    }
+    zle -N bloodline-auto-ready _bl_auto_ready
+    _bl_auto() {
+      if (( _bl_refilter )); then
+        _bl_refilter=0
+        if [[ -n $BUFFER && -z $_bl_menu_mode && $#BUFFER -lt 2048 ]]; then
+          _bl_context
+          _bl_filtering=1 _bl_menu_trigger=1
+          _bl_begin_menu
+        fi
+        return 0
+      fi
+      [[ $_bl_cfg[auto-suggest] == true || $_bl_cfg[auto-suggest-inline] == true ]] || return 0
+      [[ -n $BUFFER && $CURSOR -eq $#BUFFER && $#BUFFER -lt 2048 && $BUFFER != "$_bl_dismiss" && -z $_bl_menu_mode ]] || return 0
+      (( ! REGION_ACTIVE && ! _bl_dir_index )) || return 0
+      _bl_context
+      [[ -n $_bl_query || -n $_bl_command_name ]] || return 0
+      [[ -n $_bl_command_name || $#_bl_query -ge 2 ]] || return 0
+      _bl_menu_trigger=0
+      _bl_begin_menu
+    }
+    _bl_begin_menu() {
+      _bl_task_line=$BUFFER
+      _bl_menu_started=$EPOCHREALTIME
+      _bl_menu_mode=waiting _bl_native=()
+      local prog=$_bl_command_name
+      if [[ -n $prog && $prog != bloodline && -n $functions[_main_complete] && -n $_comps[$prog] &&
+            ( $_bl_menu_trigger == 1 || $prog != (cd|pushd|rmdir|ls|cat) || $_bl_query == -* ) &&
+            $_bl_query != *'$'* ]]; then
+        zle bloodline-gather -w 2>/dev/null
+      fi
+      if (( _bl_auto_fd < 0 )); then exec {_bl_auto_fd}< <(_bl_produce 2>/dev/null); fi
+      zle -F -w $_bl_auto_fd bloodline-auto-ready
+    }
+
+    _bl_can_generate() {
+      local prog=$_bl_command_name
+      [[ -n $prog && $prog != [-.]* && $prog != *[^a-zA-Z0-9_.+-]* && -n $commands[$prog] &&
+         -z $functions[$prog] && -z $builtins[$prog] && " $_bl_cfg[flycomp-blacklist] " != *" $prog "* ]]
+    }
+    _bl_ask_generate() {
+      _bl_menu_close
+      _bl_context
+      if ! _bl_can_generate; then
+        _bl_notice='Choose a PATH executable that is not blacklisted'
+        _bl_menu_mode=empty
+        return 0
+      fi
+      _bl_generation=$_bl_command_name
+      _bl_menu_mode=ask _bl_answer=1 _bl_menu_trigger=1
+    }
+    _bl_generate() {
+      if (( _bl_answer == 3 )); then _bl_cfg[flycomp-blacklist]+=" $_bl_generation"; fi
+      if (( _bl_answer != 1 )); then _bl_menu_close; _bl_dismiss=$BUFFER; return 0; fi
+      _bl_menu_mode=generating
+      local -a flags
+      case $_bl_cfg[sandbox] in true) flags+=(--sandbox) ;; false) flags+=(--no-sandbox) ;; esac
+      exec {_bl_gen_fd}< <(command "$_bloodline_bin" complete generate --engine "$_bl_cfg[engine]" \
+        --strategy "$_bl_cfg[strategy]" --timeout-ms "$_bl_cfg[timeout-ms]" --recurse-limit "$_bl_cfg[recurse-limit]" \
+        --cache-dir "$_bl_cfg[flycomp-output]" "${flags[@]}" -- "$_bl_generation" </dev/null 2>&1)
+      zle -F -w $_bl_gen_fd bloodline-generated
+    }
+    _bl_generated() {
+      [[ $1 == $_bl_gen_fd ]] || return 0
+      local REPLY
+      _bl_read_fd "$1" 8192 || return 0
+      _bl_gen_fd=-1
+      if [[ $_bl_menu_mode == generating && $BUFFER == "$_bl_menu_line" ]]; then
+        _bl_notice=${REPLY//[[:cntrl:]]/ }
+        _bl_menu_mode=result
+        _bl_log info "completion generation finished"
+        _bloodline_redraw
+        zle -R
+      fi
+    }
+    zle -N bloodline-generated _bl_generated
+
+    _bl_tab() {
+      _bl_refilter=0 _bl_filtering=0
+      if (( ! _bl_selected )) && [[ $_bl_menu_trigger != 1 ]]; then
+        _bl_context
+        local prog=$_bl_command_name
+        if [[ $_bl_cfg[use-flycomp] == true && ( -z $_bl_query || $_bl_query == - || $_bl_query == -- ) &&
+              ! -f $_bl_cfg[flycomp-output]/$prog.json && -z $_comps[$prog] ]] && _bl_can_generate; then
+          _bl_ask_generate
+          return
+        fi
+      fi
+      if [[ $_bl_menu_mode == menu && $#_bl_values -eq 1 ]]; then
+        _bl_menu_accept
+        return
+      fi
+      if [[ $_bl_menu_mode == (menu|background) && $#_bl_values -gt 0 ]]; then
+        _bl_menu_trigger=1
+        _bl_menu_step 1
+        return
+      fi
+      if [[ $_bl_menu_mode == waiting ]]; then _bl_menu_trigger=1; return; fi
+      _bl_menu_close
+      _bl_context
+      _bl_menu_trigger=1
+      _bl_begin_menu
+    }
+
+    _bl_menu_paint() {
+      emulate -L zsh
+      setopt extendedglob
+      local REPLY text='' reset=$'\e[0m' dim=$'\e[2m' color name desc line pair mark='' frame='' fit=''
+      local -a frames labels
+      local -i i j k end rows width cell cells maxlen=0 first size
+      case $_bl_menu_mode in
+        ask)
+          labels=('Yes' 'No' 'Never')
+          labels[_bl_answer]="[$labels[_bl_answer]]"
+          _bl_message="Generate completions for $_bl_generation? May run --help."$'\n'"${(j:    :)labels}    (y/n/b)"
+          return ;;
+        waiting) if (( _bl_menu_trigger )); then _bl_message='Completing …'; fi; return ;;
+        generating) _bl_message="Generating completions for $_bl_generation …"; return ;;
+        result|empty) _bl_message=$_bl_notice; return ;;
+        menu) ;;
+        *) return 0 ;;
+      esac
+      (( $#_bl_values )) || return 0
+      rows=$_bl_cfg[num-suggestion-rows]
+      (( rows > LINES - 4 )) && rows=$(( LINES - 4 ))
+      (( rows < 1 )) && rows=1
+      width=$(( COLUMNS - 2 ))
+      (( width > 8 )) || return 0
+      _bl_cols=1
+      if (( $#_bl_values > rows )); then
+        for name in "${_bl_values[@]}"; do (( $#name > maxlen )) && maxlen=$#name; done
+        if (( maxlen < 30 && width > (maxlen+8)*2 )); then
+          _bl_cols=$(( width / (maxlen+16) ))
+          (( _bl_cols > 3 )) && _bl_cols=3
+          (( _bl_cols < 1 )) && _bl_cols=1
+        fi
+      fi
+      cell=$(( width / _bl_cols ))
+      cells=$(( rows * _bl_cols ))
+      if (( _bl_selected > 0 && _bl_selected < _bl_top )); then _bl_top=$(( ((_bl_selected-1)/_bl_cols)*_bl_cols+1 )); fi
+      if (( _bl_selected >= _bl_top + cells )); then _bl_top=$(( ((_bl_selected-1)/_bl_cols)*_bl_cols - cells + _bl_cols + 1 )); fi
+      end=$(( _bl_top + cells - 1 ))
+      (( end > $#_bl_values )) && end=$#_bl_values
+      _bl_menu_rows=$(( (end - _bl_top) / _bl_cols + 1 ))
+      _bl_cell_width=$cell
+      for (( i=_bl_top; i <= end; i++ )); do
+        if (( i > _bl_top && (i - _bl_top) % _bl_cols == 0 )); then text+=$'\n'; fi
+        name=$_bl_values[i]
+        desc=$_bl_desc[i]
+        if [[ $desc == *$'\t'* ]]; then
+          frames=("${(@ps:\t:)desc}")
+          k=1
+          if [[ $_bl_cfg[show-animations] == true ]]; then k=$(( int(EPOCHREALTIME * 24) % $#frames + 1 )); fi
+          desc=$frames[k]
+        fi
+        color=''
+        case $_bl_kinds[i] in
+          dir) color=${_bl_ls[di]:-34} ;;
+          link) color=${_bl_ls[ln]:-36} ;;
+          executable) color=${_bl_ls[ex]:-32} ;;
+          file)
+            color=$_bl_ls[fi]
+            for pair in ${(k)_bl_ls}; do
+              if [[ $pair == '*'* && $name == *"${pair[2,-1]}" ]]; then color=$_bl_ls[$pair]; break; fi
+            done ;;
+          ref|stash) color=35 ;;
+          option) color=36 ;;
+        esac
+        mark='  '
+        if (( i == _bl_selected )); then mark=$'\e[1;7m› '; fi
+        [[ -n $color ]] && mark+=$'\e['"$color"m
+        _bl_width "$name"
+        size=$REPLY
+        if (( size > cell - 4 )); then
+          name="${(mr:cell-5:)name}…"
+          size=$(( cell-4 ))
+        fi
+        line="$mark$name$reset"
+        if [[ -n $desc ]] && (( cell > size + 6 )); then
+          fit=${desc//$'\e'\[[0-9\;:]#m/}
+          _bl_width "$fit"
+          if (( REPLY > cell - size - 5 )); then
+            desc="${(mr:cell-size-6:)fit}…"
+            (( size = cell - 3 ))
+          else (( size += REPLY + 2 )); fi
+          line+="  ${_bl_sgr[secondary-text]:-$dim}$desc$reset"
+        fi
+        text+="$line${(l:cell-size-2:: :):-}"
+      done
+      if (( $#_bl_values > cells )); then
+        text+=$'\n'"${_bl_sgr[scrollbar]:-$dim}$_bl_top–$end / $#_bl_values$reset"
+      fi
+      _bl_message=$text
+    }
+
+    _bl_menu_highlight() {
+      local -i start=$#_bl_before i pos=1 end
+      local query=${(L)_bl_query} text
+      if [[ $_bl_menu_mode == (menu|background) && -n $_bl_auto_tail && ( $_bl_selected -gt 0 || -z $POSTDISPLAY ) ]]; then
+        POSTDISPLAY=$_bl_auto_tail
+      fi
+      if (( _bl_selected )) && [[ $_bl_cfg[inline-preview] == true ]]; then
+        text="$BUFFER$POSTDISPLAY"
+        end=$(( $#text - $#_bl_after ))
+        region_highlight+=("$start $end ${_bl_styles[inline-suggestion]:-fg=8,italic}")
+        for (( i=start+1; i<=end && pos<=$#query; i++ )); do
+          if [[ ${(L)text[i]} == "$query[pos]" ]]; then
+            region_highlight+=("$(( i-1 )) $i ${_bl_styles[matching-char]:-bold}")
+            (( pos++ ))
+          fi
+        done
+      elif [[ -n $POSTDISPLAY ]]; then
+        region_highlight+=("$#BUFFER $(( $#BUFFER + $#POSTDISPLAY )) ${_bl_styles[inline-suggestion]:-fg=8}")
+      fi
+      return 0
+    }
+
+    # ZLE 5.x understands bold/underline/colours, but filters out italics and
+    # other SGR attributes. Restyle the already rendered token, without changing
+    # the buffer or relying on terminal cursor reports. Never print control bytes
+    # from history or the command line directly to the tty.
+    _bl_paint_preview() {
+      local -i selected=0 from=$#BUFFER to pos=1 offset i
+      if (( _bl_selected )) && [[ $_bl_cfg[inline-preview] == true ]]; then
+        selected=1
+        from=$#_bl_before
+      elif [[ -z $POSTDISPLAY || -z $_bl_sgr[inline-suggestion] ]]; then return 0; fi
+      [[ $_bl_cursor_hidden == 0 && $TERM != dumb ]] || return 0
+      local all="$BUFFER$POSTDISPLAY" text c styled='' REPLY prefix=$'\e7' query=${(L)_bl_query}
+      local regular=${_bl_sgr[inline-suggestion]} matching=${_bl_sgr[matching-char]}
+      [[ $all != *[[:cntrl:]]* && $#all -le 2048 ]] || return 0
+      [[ -n $regular ]] || regular=$'\e[90m'
+      [[ -n $matching ]] || matching=$'\e[1;39m'
+      to=$#all
+      (( selected )) && (( to-=$#_bl_after ))
+      (( to > from && CURSOR >= from )) || return 0
+      _bl_width "$all"
+      (( REPLY + _bl_prompt_cols < COLUMNS )) || return 0
+      text=$all[from+1,to]
+      _bl_width "$all[from+1,CURSOR]"
+      offset=$REPLY
+      (( offset )) && prefix+=$'\e['"${offset}D"
+      if (( selected )); then
+        styled=$regular$'\e[3m'
+        for (( i=1; i<=$#text; i++ )); do
+          c=$text[i]
+          if (( pos <= $#query )) && [[ ${(L)c} == "$query[pos]" ]]; then
+            styled+="$matching$c"$'\e[0m'"$regular"$'\e[3m'
+            (( pos++ ))
+          else styled+=$c; fi
+        done
+      else styled="$regular$text"; fi
+      zle -R
+      _bl_emit "$prefix$styled"$'\e[0m\e8'
+    }
+"##

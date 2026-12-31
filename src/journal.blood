@@ -1,0 +1,319 @@
+namespace bloodline
+
+// Append-only history. A command can outlive other commands in the same file.
+// Join start and end by id, keeping starts which have no matching end yet.
+@derive(std.Json)
+struct HistoryItem {
+    pub id: str = "",
+    pub cmd: str = "",
+    pub cwd: str = "",
+    pub host: str = "",
+    pub sesh: str = "",
+    pub ts: u64 = 0,
+    pub duration: u64 = 0,
+    pub es: i64 = -1,
+    pub ps: str = "",
+}
+
+fn new_id() -> str needs { std.sys.Host } {
+    try { std.Uuid.v7()?.text() } catch {
+        std.os.Errno { .. } => "${std.sys.Clock.wall().ns}-${std.sys.Process.pid()}"
+    }
+}
+
+fn journal_path(a: Args) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    expand_tilde(a.value("jsonl-path") ?? std.sys.Env.var("BLOODLINE_HISTORY_JSONL") ??
+        std.path.join(plugin_data_path(a.value("data-dir"), home), "history.jsonl"), home)
+}
+
+fn uses_journal(a: Args) -> bool needs { std.sys.Env } {
+    let backend = a.value("backend") ?? std.sys.Env.var("BLOODLINE_HISTORY_BACKEND") ?? ""
+    backend == "jsonl" || backend == "flyline" || backend == "bloodline" || (backend.is_empty() && a.has("jsonl-path"))
+}
+
+fn start_record(e: HistoryItem) -> str {
+    let id = std.json.encode(e.id)
+    let cmd = std.json.encode(e.cmd)
+    let cwd = std.json.encode(e.cwd)
+    let host = std.json.encode(e.host)
+    let sesh = std.json.encode(e.sesh)
+    "{\"type\":\"start\",\"id\":$id,\"ts\":${e.ts},\"cmd\":$cmd,\"cwd\":$cwd,\"host\":$host,\"sesh\":$sesh}\n"
+}
+
+fn end_record(id: str, ts: u64, es: i64, ps: str) -> str {
+    "{\"type\":\"end\",\"id\":${std.json.encode(id)},\"ts\":$ts,\"es\":$es,\"ps\":${std.json.encode(ps)}}\n"
+}
+
+fn read_event(line: str, mut items: Vec<HistoryItem>, mut starts: Map<str, u64>) fails { std.json.Bad } {
+    let event = std.json.Cursor.new(line)
+    let kind = event.str_or("type", "")?
+    let id = event.str_or("id", "")?
+    let ts = event.u64_or("ts", 0)?
+    if kind == "end" {
+        if starts.lookup(id) is .Some(i) {
+            let es = event.i64_or("es", -1)?
+            let ps = event.str_or("ps", "")?
+            let begin = items[i].ts
+            items[i].es = es
+            items[i].ps = ps
+            if ts >= begin { items[i].duration = ts - begin }
+        }
+        return
+    }
+    if kind != "start" && !kind.is_empty() { return }
+    let cmd = event.str_or("cmd", "")?
+    if cmd.trim().is_empty() || cmd.contains("\0") { return }
+    let item = HistoryItem {
+        id: id.clone(), cmd, ts, cwd: event.str_or("cwd", "")?, host: event.str_or("host", "")?,
+        sesh: event.str_or("sesh", "")?, duration: event.u64_or("duration", 0)?,
+        es: event.i64_or("es", -1)?, ps: event.str_or("ps", "")?,
+    }
+    if !id.is_empty() { starts.insert(id, items.len()) }
+    items.push(move item)
+}
+
+fn journal_parse(raw: [u8]) -> Vec<HistoryItem> {
+    let items: Vec<HistoryItem> = []
+    let starts = Map.new<str, u64>()
+    let pos: u64 = 0
+    for i in 0..raw.len() {
+        if raw[i] != B_NL { continue }
+        if i > pos {
+            let line = std.text.from_utf8_lossy(raw[pos..i])
+            read_event(line, mut items, mut starts) ?? ()
+        }
+        pos = i + 1
+    }
+    items
+}
+
+fn journal_fingerprint(path: str) -> (u64, u64, i64) needs { std.sys.Fs } {
+    if path.is_empty() { return (0, 0, 0) }
+    try {
+        let st = std.sys.Fs.stat(path)?
+        (st.inode, st.len, st.modified.ns)
+    } catch { std.sys.IoError { .. } => (0, 0, 0) }
+}
+
+fn read_journal(a: Args) -> Vec<HistoryItem> needs { std.sys.Host } {
+    if !uses_journal(a) || a.has("no-file") { return [] }
+    let bytes = history_tail(journal_path(a), HISTORY_CAP) ?? Vec.new<u8>()
+    journal_parse(bytes)
+}
+
+fn journal_candidates(items: [HistoryItem], cwd: str, window: u64) -> Vec<str> {
+    let order: Vec<str> = []
+    for pass in 0..2 {
+        let i = items.len()
+        while i > 0 {
+            i -= 1
+            let local = !cwd.is_empty() && items.len() - i <= window && items[i].cwd == cwd
+            if local == (pass == 0) { order.push(items[i].cmd.clone()) }
+        }
+    }
+    order
+}
+
+fn journal_suggestions(items: [HistoryItem], a: Args) -> Vec<str> needs { std.sys.Env } {
+    let pref = a.value("prefer") ?? std.sys.Env.var("BLOODLINE_HISTORY_PREFER") ?? "cwd"
+    let cwd = if pref == "cwd" { a.value("cwd") ?? std.sys.Env.var("PWD") ?? "" } else { "" }
+    journal_candidates(items, cwd, parse_count(a.value("prefer-window") ?? "1000"))
+}
+
+fn history_info(e: HistoryItem) -> str {
+    let out = ""
+    if e.ts > 0 && e.ts <= 9223372036854775807 {
+        let at = std.time.Timestamp { ns: e.ts.to_i64() }
+        out.push(std.time.format_civil(std.time.utc(at), "%F %T UTC"))
+    }
+    if !e.cwd.is_empty() { out.push("  ${e.cwd}") }
+    if !e.host.is_empty() { out.push("  @${e.host}") }
+    if e.es >= 0 { out.push("  exit ${e.es}") }
+    if e.duration > 0 { out.push("  ${e.duration / 1000000}ms") }
+    out.trim()
+}
+
+fn journal_details(items: [HistoryItem]) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for e in items {
+        out.insert(e.cmd.clone(), history_info(e))
+    }
+    out
+}
+
+// Open with O_NOFOLLOW and explicit owner-only creation mode. A lock also
+// covers the import deduplication scan. Preserve a partial last line after a
+// crash, but never glue the next JSON document to it.
+fn append_records(fd: std.os.Fd, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if text.is_empty() { return }
+    let size = std.sys.Fs.size(fd)?
+    let payload = if size > 0 && std.sys.Fs.read_exact_at(fd, size - 1, 1)?[0] != B_NL {
+        "\n$text"
+    } else { text.clone() }
+    let done: u64 = 0
+    let bytes = std.bytes.of_str(payload)
+    while done < bytes.len() {
+        let n = std.sys.Fs.write_at(fd, size + done, bytes[done..])?
+        if n == 0 { fail std.sys.io(.UnexpectedEof, "history") }
+        done += n
+    }
+}
+
+fn journal_open(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600u32)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)?.kind != .File { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.lock(fd, .Exclusive)?
+    move fd
+}
+
+fn append_event(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = journal_open(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    append_records(fd, text)?
+}
+
+fn shell_import(raw: [u8]) -> Vec<HistoryItem> {
+    // Plain Bash and recent zsh use UTF-8. Older zsh history may be metafied.
+    let b = try { std.bytes.validate_utf8(raw)?; raw.to_vec() } catch { std.Malformed { .. } => unmetafy(raw) }
+    let items: Vec<HistoryItem> = []
+    let i: u64 = 0
+    let timestamp: u64 = 0
+    while i < b.len() {
+        let prefix = extended_prefix_len(b, i)
+        let duration: u64 = 0
+        if prefix > 0 {
+            let fields = std.text.from_utf8_lossy(b[i + 2..i + prefix - 1]).split(":")
+            timestamp = parse_count(fields[0])
+            duration = parse_count(fields[1])
+        }
+        let end = i + prefix
+        while end < b.len() {
+            if b[end] == B_NL && (end == i || b[end - 1] != B_BACKSLASH || extended_prefix_len(b, end + 1) != 0) { break }
+            end += 1
+        }
+        let cmd = entry_text(b, i + prefix, end)
+        i = end + 1
+        if prefix == 0 && cmd.starts_with("#") && cmd.len() >= 10 {
+            if (try std.num.parse_u64(cmd[1..])).ok() is .Some(stamp) {
+                timestamp = stamp
+                continue
+            }
+        }
+        if !cmd.trim().is_empty() && !cmd.contains("\0") {
+            items.push(HistoryItem { cmd, ts: std.num.min(timestamp, 9223372036) * 1000000000,
+                duration: std.num.min(duration, 9223372036) * 1000000000 })
+        }
+        timestamp = 0
+    }
+    items
+}
+
+const IMPORT_CAP: u64 = 67108864
+
+fn import_items(path: str) -> Vec<HistoryItem> needs { std.sys.Host } fails { std.sys.IoError } {
+    let head = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move head)
+    if std.sys.Fs.stat_fd(head)?.kind != .File { fail std.sys.io(.Invalid, path) }
+    let n = std.sys.Fs.size(head)?
+    if n >= 16 && std.text.from_utf8_lossy(std.sys.Fs.read_exact_at(head, 0, 16)?) == "SQLite format 3\0" {
+        let sql = r#"SELECT json_object('id',coalesce(id,''),'ts',max(coalesce(timestamp,0),0),'duration',max(coalesce(duration,0),0),'es',coalesce(exit,-1),'cmd',coalesce(command,''),'cwd',coalesce(cwd,''),'host',coalesce(hostname,''),'sesh',coalesce(session,'')) FROM history WHERE deleted_at IS NULL ORDER BY timestamp;"#
+        let cmd = std.sys.command("sqlite3")
+        for arg in ["-readonly", "-batch", "-init", "/dev/null", std.sys.Fs.resolve(path)?, sql] { std.sys.arg(mut cmd, arg) }
+        std.sys.timeout(mut cmd, 30000000000)
+        let out = std.sys.run_bytes(cmd, IMPORT_CAP)?
+        if out.truncated || out.timed_out || out.status != (.Code { code: 0u8 }) { fail std.sys.io(.Invalid, path) }
+        return journal_parse(out.stdout)
+    }
+    if n > IMPORT_CAP { fail std.sys.io(.Invalid, path) }
+    let raw = std.sys.Fs.read_exact_at(head, 0, n)?
+    if path.ends_with(".jsonl") { return journal_parse(raw) }
+    shell_import(raw)
+}
+
+fn journal_key(e: HistoryItem) -> str {
+    "${e.ts / 1000000000}:${e.cmd}"
+}
+
+fn import_history(source: str, target: str) -> u64 needs { std.sys.Host } fails { std.sys.IoError } {
+    let items = import_items(source)?
+    let fd = journal_open(target)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let seen = Set.new<str>()
+    let size = std.sys.Fs.size(fd)?
+    if size > IMPORT_CAP { fail std.sys.io(.Invalid, target) }
+    let existing = journal_parse(std.sys.Fs.read_exact_at(fd, 0, size)?)
+    for e in existing { seen.insert(journal_key(e)) }
+    let session = new_id()
+    let batch = ""
+    let n: u64 = 0
+    for entry in items {
+        if !seen.insert(journal_key(entry)) { continue }
+        let item = entry.clone()
+        item.id = new_id()
+        if item.sesh.is_empty() { item.sesh = session.clone() }
+        batch.push(start_record(item))
+        if (item.duration > 0 || item.es >= 0) && item.duration <= std.u64.MAX - item.ts {
+            batch.push(end_record(item.id, item.ts + item.duration, item.es, item.ps))
+        }
+        n += 1
+        if batch.len() >= 65536 {
+            append_records(fd, batch)?
+            batch = ""
+        }
+    }
+    append_records(fd, batch)?
+    n
+}
+
+fn journal_command(a: Args) -> u8 needs { std.sys.Host } {
+    let sub = a.rest[0]
+    if sub == "session" { print("${new_id()}\n"); return 0 }
+    let path = journal_path(a)
+    if sub == "list" {
+        if a.value("backend") == .Some("zsh") {
+            let commands = unique_newest_first(picker_history(history_file(a)))
+            let limit = parse_count(a.value("limit") ?? "8192")
+            for i in 0..std.num.min(commands.len(), limit) {
+                let delim = if a.has("null") { "\0" } else { "\n" }
+                print("${commands[i]}$delim")
+            }
+            return 0
+        }
+        let history = journal_parse(history_tail(path, HISTORY_CAP) ?? Vec.new<u8>())
+        let i = history.len()
+        let limit = parse_count(a.value("limit") ?? "8192")
+        while i > 0 && history.len() - i < limit {
+            i -= 1
+            if a.has("json") { print("${std.json.encode(history[i])}\n") }
+            else if a.has("null") { print("${history[i].cmd}\0") }
+            else { print("${history[i].cmd}\n") }
+        }
+        return 0
+    }
+    if !ensure_dir(path) { return 1 }
+    if sub == "import" {
+        let source = if a.rest.len() > 1 { a.rest[1].clone() } else { history_path(a) }
+        return try {
+            let n = import_history(source, path)?
+            print("imported $n commands into $path\n")
+            0
+        } catch { std.sys.IoError { kind, .. } => die("history: cannot import $source into $path: ${kind.message()}") }
+    }
+    let ts = std.sys.Clock.wall().ns.to_u64()
+    let id = a.value("id") ?? new_id()
+    let text = if sub == "start" {
+        let cmd = std.text.from_utf8_lossy(read_stdin().view_of())
+        if cmd.trim().is_empty() || cmd.contains("\0") { return die("history start: expected a command on stdin") }
+        start_record(HistoryItem { cmd, ts, id: id.clone(), cwd: a.value("cwd") ?? std.sys.Env.var("PWD") ?? "",
+            host: a.value("host") ?? "", sesh: a.value("session") ?? new_id() })
+    } else if sub == "end" && a.has("id") && !id.is_empty() {
+        end_record(id, ts, std.num.parse_i64(a.value("status") ?? "0") ?? -1, a.value("pipestatus") ?? "")
+    } else { return die("history: expected import, list, session, start, or end --id ID") }
+    try {
+        append_event(path, text)?
+        if sub == "start" { print("$id\n") }
+        0
+    } catch { std.sys.IoError { kind, .. } => die("history: cannot append to $path: ${kind.message()}") }
+}

@@ -94,3 +94,12 @@ test "recent entries win over the file" {
     assert suggest("git", ["git"], file) == " status"
     assert suggest("git", [], file) == " status"
 }
+
+test "modern plain UTF-8 history is independent of zsh's metafied format" {
+    let text = "echo 中文\nprint テスト 🌃\n"
+    let raw = std.bytes.of_str(text)
+    assert parse(raw) == ["echo 中文", "print テスト 🌃"]
+    assert suggest_in(raw, "echo 中") == "文"
+    assert suggest_in(raw, "print テス") == "ト 🌃"
+    assert suggest_in(metafy(text), "print テス") == "ト 🌃"
+}

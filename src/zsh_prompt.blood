@@ -1,0 +1,264 @@
+namespace bloodline
+
+const ZSH_PROMPT: str = r##"
+    typeset -gi _bl_prompt_fd=-1 _bl_dir_index=0 _bl_cont=1 _bl_fill_active=0
+    typeset -g _bl_left='' _bl_right='' _bl_render_left='' _bl_render_right='' _bl_render_cont=''
+    typeset -g _bl_published=$PROMPT _bl_rpublished=$RPROMPT _bl_saved_ps2=$PS2
+    typeset -g _bl_template_left='' _bl_template_right='' _bl_last_lhs='' _bl_last_rhs=''
+    typeset -gi _bl_user_left=0 _bl_user_right=0 _bl_prompt_cols=0 _bl_right_cols=0 _bl_last_cols=0
+    typeset -ga _bl_dirs
+    typeset -gF 6 _bl_epoch=$EPOCHREALTIME
+    _bl_width() {
+      # zsh's (m) flag measures padding in terminal cells, including wide and
+      # combining characters. Use a pad larger than the maximum display width.
+      local s=$1
+      local -i upto=$(( $#s * 2 + 8 ))
+      local padded=${(mr:upto:)s}
+      REPLY=$(( upto + $#s - $#padded ))
+    }
+    _bl_visible() {
+      emulate -L zsh
+      setopt extendedglob
+      local s=${(%)1}
+      s=${s//$'\e'\[[0-9\;:]#[mK]/}
+      REPLY=${s//$'\e'\][^$'\a']#$'\a'/}
+    }
+    _bl_span() {
+      _bl_visible "$1"
+      _bl_width "$REPLY"
+    }
+    _bl_directory_init() {
+      local dir=$PWD
+      _bl_dirs=("$dir")
+      while [[ $dir != / && -n $dir && $#_bl_dirs -lt 128 ]]; do
+        dir=${dir:h}
+        _bl_dirs+=("$dir")
+      done
+      _bl_dir_index=0
+    }
+    _bl_directory() {
+      local target
+      case $1 in
+        startPromptDirSelect) _bl_dir_index=1 ;;
+        promptDirMoveLeft) (( _bl_dir_index < $#_bl_dirs )) && (( _bl_dir_index++ )) ;;
+        promptDirMoveRight) (( _bl_dir_index > 0 )) && (( _bl_dir_index-- )) ;;
+        promptDirMoveToStart) _bl_dir_index=$#_bl_dirs ;;
+        promptDirMoveToEnd) _bl_dir_index=1 ;;
+        promptDirAcceptEntry)
+          target=$_bl_dirs[_bl_dir_index]
+          _bl_dir_index=0
+          if [[ -n $target ]] && builtin cd -q -- "$target"; then
+            _bloodline_finish
+            _bloodline_fresh=1
+            _bloodline_start
+            _bl_prompt_begin
+            _bl_shell_cwd
+          fi ;;
+      esac
+      _bl_prompt_render
+      zle reset-prompt
+    }
+    _bl_template() {
+      emulate -L zsh
+      setopt extendedglob
+      local text=$1 name alias_name REPLY s fmt
+      local -a match mbegin mend
+      for name in ${(Ok)_bl_widgets}; do
+        alias_name=${name/#BLOODLINE_/FLYLINE_}
+        if [[ $text == *"$name"* || $text == *"$alias_name"* ]]; then
+          _bl_widget_value "$name"
+          text=${text//"$name"/"$REPLY"}
+          [[ $alias_name != "$name" ]] && text=${text//"$alias_name"/"$REPLY"}
+        fi
+      done
+      text=${text//BLOODLINE_PROMPT_LINE_NUMBER/$_bl_cont}
+      text=${text//FLYLINE_PROMPT_LINE_NUMBER/$_bl_cont}
+      text=${text//BLOODLINE_CWD/%~}
+      text=${text//BLOODLINE_STATUS/$_bl_last_rc}
+      text=${text//BLOODLINE_PIPESTATUS/$_bl_last_pipe}
+      text=${text//\\u/%n}
+      text=${text//\\h/%m}
+      text=${text//\\H/%M}
+      text=${text//\\w/%~}
+      text=${text//\\W/%1~}
+      text=${text//\\t/%D\{%H:%M:%S\}}
+      text=${text//\\T/%D\{%I:%M:%S\}}
+      text=${text//\\@/%D\{%I:%M%p\}}
+      text=${text//\\A/%T}
+      text=${text//\\D\{/%D\{}
+      text=${text//\%.3f/.%3.}
+      text=${text//\%.6f/.%6.}
+      text=${text//\%f\}/%9.\}}
+      text=${text//\\n/$'\n'}
+      text=${text//\\e/$'\e'}
+      text=${text//\\033/$'\e'}
+      text=${text//\\\[/}
+      text=${text//\\\]/}
+      text=${text//(#b)($'\e'\[[0-9\;:]#m)/%\{$match[1]%\}}
+      # The caller uses the leading underscore result to avoid shadowing REPLY
+      # while a widget is expanded.
+      _bl_expanded=$text
+    }
+    _bl_repeat_fill() {
+      local fill=$1
+      local -i n=$2 w r
+      local result=''
+      REPLY=''
+      [[ -n $fill && $n -gt 0 ]] || return 0
+      _bl_span "$fill"
+      w=$REPLY
+      if (( w <= 0 )); then REPLY=''; return 0; fi
+      (( n > 8192 )) && n=8192
+      repeat $(( n/w )); do result+=$fill; done
+      r=$(( n%w ))
+      if (( r )); then
+        _bl_visible "$fill"
+        result+=${(mr:r:)REPLY}
+      fi
+      REPLY=$result
+    }
+    _bl_prompt_render() {
+      _bloodline_on BLOODLINE_PROMPT || return 0
+      emulate -L zsh
+      local lhs=$_bl_left rhs=$_bl_right fill=${BLOODLINE_PS1_FILL-${PS1_FILL-}}
+      local ruler=${BLOODLINE_PROMPT_RULER-${PROMPT_RULER-${PS1_RULER-}}}
+      local REPLY _bl_expanded left right output='' pad selected
+      local -a ll rr
+      local -i i lw rw space count width=$(( COLUMNS - 1 )) used=0
+      _bl_has_animation=0
+      if [[ $1 == final ]]; then
+        lhs=${BLOODLINE_FINAL_PROMPT-${PS1_FINAL-'❯ '}}
+        rhs=${BLOODLINE_FINAL_RPROMPT-${RPS1_FINAL-${RPROMPT_FINAL-}}}
+        fill=${BLOODLINE_FINAL_FILL-${PS1_FILL_FINAL-}}
+        ruler=${BLOODLINE_FINAL_RULER-${PROMPT_RULER_FINAL-${PS1_RULER_FINAL-}}}
+        _bl_template "$lhs"; lhs=$_bl_expanded
+        _bl_template "$rhs"; rhs=$_bl_expanded
+      else
+        if (( ${+BLOODLINE_PS1} || _bl_user_left )); then
+          _bl_template "${BLOODLINE_PS1-$_bl_template_left}"; lhs=$_bl_expanded
+        fi
+        if (( ${+BLOODLINE_RPS1} || _bl_user_right )); then
+          _bl_template "${BLOODLINE_RPS1-$_bl_template_right}"; rhs=$_bl_expanded
+        fi
+        if (( _bl_dir_index )); then
+          selected=${_bl_dirs[_bl_dir_index]//\%/%%}
+          selected=${selected//[[:cntrl:]]/?}
+          lhs="%F{cyan}%S$selected%s%f  %F{8}← →  Enter  Esc%f "
+        fi
+      fi
+      if [[ -n $ruler ]]; then
+        if [[ $ruler != empty-line ]]; then
+          _bl_template "$ruler"; _bl_repeat_fill "$_bl_expanded" "$width"; output=$REPLY
+        fi
+        output+=$'\n'
+      fi
+      _bl_clock=0
+      if [[ $lhs$rhs$fill == *'%D{'* || $lhs$rhs$fill == *'%T'* ]]; then _bl_clock=1; fi
+      _bl_fill_active=0
+      if [[ -n $fill ]]; then _bl_fill_active=1; _bl_template "$fill"; fill=$_bl_expanded; fi
+      ll=("${(@f)lhs}") rr=("${(@f)rhs}")
+      count=$(( $#ll > $#rr ? $#ll : $#rr ))
+      for (( i=1; i <= count; i++ )); do
+        left=$ll[i] right=$rr[i]
+        _bl_span "$left"; lw=$REPLY
+        _bl_span "$right"; rw=$REPLY
+        space=$(( width - lw - rw ))
+        if (( i < count )); then
+          [[ -n $fill ]] && pad=$fill || pad=' '
+          _bl_repeat_fill "$pad" "$space"
+          output+="$left$REPLY$right"$'\n'
+        else
+          _bl_last_lhs=$left _bl_last_rhs=$right _bl_prompt_cols=$lw _bl_right_cols=$rw
+          output+=$left
+          if [[ -n $fill ]]; then
+            if (( _bl_active )); then _bl_width "$BUFFER$POSTDISPLAY"; used=$REPLY; fi
+            _bl_repeat_fill "$fill" "$(( space - used - 2 ))"
+            right="$REPLY$right"
+          fi
+        fi
+      done
+      _bl_render_left=$output
+      _bl_render_right=$right
+      _bl_last_cols=$COLUMNS
+      # PROMPT_SUBST must not re-evaluate names read from git, the filesystem,
+      # or a widget. Keep dollar and backtick text behind one indirection.
+      if [[ $_bl_prompt_subst == on ]]; then
+        PROMPT='${_bl_render_left}'
+        RPROMPT='${_bl_render_right}'
+      else
+        PROMPT=$_bl_render_left
+        RPROMPT=$_bl_render_right
+      fi
+      _bl_published=$PROMPT
+      _bl_rpublished=$RPROMPT
+    }
+
+    _bl_prompt_close() {
+      if (( _bl_prompt_fd >= 0 )); then
+        _bl_close_fd "$_bl_prompt_fd"
+        _bl_prompt_fd=-1
+      fi
+      _bl_widgets_close
+      return 0
+    }
+    _bl_prompt_ready() {
+      [[ $1 == $_bl_prompt_fd ]] || return 0
+      local REPLY
+      _bl_read_fd "$1" 131072 || return 0
+      _bl_prompt_fd=-1
+      if [[ $REPLY == ?*$'\0'*$'\0' ]]; then
+        _bl_left=${REPLY%%$'\0'*}
+        _bl_right=${REPLY#*$'\0'}
+        _bl_right=${_bl_right%$'\0'}
+        _bl_prompt_render
+        zle reset-prompt
+        if [[ -n $_bl_last_message || -n $POSTDISPLAY ]]; then _bloodline_redraw; fi
+        _bl_request_position
+      fi
+      return 0
+    }
+    zle -N bloodline-prompt-ready _bl_prompt_ready
+    _bl_prompt_begin() {
+      _bl_cont=1
+      _bl_directory_init
+      if ! _bloodline_on BLOODLINE_PROMPT; then
+        _bl_last_lhs=${PROMPT##*$'\n'} _bl_last_rhs=$RPROMPT _bl_last_cols=$COLUMNS
+        local REPLY
+        _bl_span "$_bl_last_lhs"; _bl_prompt_cols=$REPLY
+        _bl_span "$_bl_last_rhs"; _bl_right_cols=$REPLY
+        return 0
+      fi
+      if [[ $PROMPT != "$_bl_published" ]]; then _bl_template_left=$PROMPT; _bl_user_left=1; fi
+      if [[ $RPROMPT != "$_bl_rpublished" ]]; then _bl_template_right=$RPROMPT; _bl_user_right=1; fi
+      _bl_prompt_close
+      _bl_left='%1~ %F{green}❯%f '
+      _bl_right=''
+      if (( _bl_last_rc )); then _bl_left="%1~ %F{red}$_bl_last_rc ❯%f "; fi
+      _bl_widgets_begin
+      _bl_prompt_render
+      if (( ! ${+BLOODLINE_PS1} && ! _bl_user_left || ! ${+BLOODLINE_RPS1} && ! _bl_user_right )); then
+        exec {_bl_prompt_fd}< <(BLOODLINE_PROMPT_GIT=${BLOODLINE_PROMPT_GIT:-1} BLOODLINE_PROMPT_SYMBOL=${BLOODLINE_PROMPT_SYMBOL:-❯} \
+          BLOODLINE_PROMPT_DEPTH=${BLOODLINE_PROMPT_DEPTH:-4} command "$_bloodline_bin" prompt both \
+          --status "$_bl_last_rc" --duration-ms "$_bl_last_ms" --cwd "$PWD" 2>/dev/null)
+        zle -F -w "$_bl_prompt_fd" bloodline-prompt-ready
+      fi
+      return 0
+    }
+    _bl_continuation() {
+      _bloodline_on BLOODLINE_PROMPT || return 0
+      local _bl_expanded REPLY
+      (( _bl_cont++ ))
+      _bl_template "${BLOODLINE_PS2-$_bl_saved_ps2}"
+      _bl_render_cont=$_bl_expanded
+      if [[ $_bl_prompt_subst == on ]]; then PS2='${_bl_render_cont}'; else PS2=$_bl_render_cont; fi
+      _bl_span "$_bl_render_cont"; _bl_prompt_cols=$REPLY
+      zle reset-prompt
+    }
+    _bl_final_prompt() {
+      if _bloodline_on BLOODLINE_PROMPT && [[ ${BLOODLINE_TRANSIENT:-0} == 1 || -v PS1_FINAL || -v RPS1_FINAL || -v PS1_FILL_FINAL || -v PROMPT_RULER_FINAL ]]; then
+        _bl_prompt_render final
+        zle reset-prompt
+      fi
+      return 0
+    }
+"##

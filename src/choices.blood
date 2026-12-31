@@ -1,0 +1,151 @@
+namespace bloodline
+
+// This format is also used by the ZLE menu. Only the word is inserted.
+// Descriptions are data. Allow SGR and tab-delimited animation frames, never
+// an arbitrary terminal control or a piece of generated shell source.
+@derive(std.Json)
+struct Choice {
+    pub word: str,
+    pub kind: str = "word",
+    pub description: str = "",
+    pub scope: str = "",
+    pub score: i64 = 0,
+    pub modified: i64 = 0,
+}
+
+fn safe_word(word: str) -> bool {
+    if word.is_empty() || word.len() > 4096 { return false }
+    for c in word.chars() {
+        if c < 32u32 || (c >= 127u32 && c <= 159u32) { return false }
+    }
+    true
+}
+
+fn clean_description(text: str, sgr: bool) -> str {
+    let s = ""
+    let i: u64 = 0
+    while i < text.len() && s.len() < 8192 {
+        let b = text.byte(i)
+        if b == 27u8 && i + 1 < text.len() && text.byte(i + 1) == B_LBRACKET {
+            let j = i + 2
+            while j < text.len() && (is_digit(text.byte(j)) || text.byte(j) == B_SEMI || text.byte(j) == B_COLON) {
+                j += 1
+            }
+            if j < text.len() && text.byte(j) == 109u8 {
+                if sgr && j - i <= 64 { s.push(text[i..j + 1]) }
+                i = j + 1
+                continue
+            }
+        }
+        let ch = std.text.decode_char(text, i)
+        if (ch.c >= 32u32 && (ch.c < 127u32 || ch.c >= 160u32)) || b == B_TAB {
+            s.push(text[i..i + ch.len])
+        }
+        i += ch.len
+    }
+    s
+}
+
+fn choice_score(q: str, word: str, mode: str, folder: bool) -> Option<i64> {
+    if q.is_empty() { return .Some(0) }
+    if word == q { return .Some(100000) }
+    if word.starts_with(q) { return .Some(90000) }
+    if std.text.ascii_lower_str(word).starts_with(std.text.ascii_lower_str(q)) { return .Some(80000) }
+    if mode == "none" || (mode == "folder-prefixes" && folder) { return .None }
+    let m = fuzzy.Matcher.new(.Insensitive)
+    m.score_only(q, word)
+}
+
+fn age_text(now: i64, then: i64) -> str {
+    if then <= 0 { return "" }
+    if then >= now { return "now" }
+    let d = now - then
+    if d < 60 { return "${d}s ago" }
+    if d < 3600 { return "${d / 60}m ago" }
+    if d < 86400 { return "${d / 3600}h ago" }
+    if d < 2592000 { return "${d / 86400}d ago" }
+    if d < 31536000 { return "${d / 2592000}mo ago" }
+    "${d / 31536000}y ago"
+}
+
+fn rank_choices(mut rows: Vec<Choice>, mtime: bool) {
+    rows.sort_by({ a, b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater }
+        else if mtime && a.modified > b.modified { .Less }
+        else if mtime && a.modified < b.modified { .Greater }
+        else { std.text.cmp(a.word, b.word) }
+    })
+}
+
+fn emit_choices(move rows: Vec<Choice>, a: Args) -> u8 needs { std.sys.Host } {
+    let q = a.value("query") ?? ""
+    let mode = a.value("fuzzy-mode") ?? "all"
+    let limit = std.num.min(parse_count(a.value("limit") ?? "256"), 4096)
+    let found: Vec<Choice> = []
+    let seen = Set.new<str>()
+    for row in rows {
+        if !safe_word(row.word) || !seen.insert(row.word.clone()) { continue }
+        let score: Option<i64> = if row.kind == "home" || row.kind == "file" || row.kind == "dir" || row.kind == "link" || row.kind == "executable" {
+            .Some(row.score)
+        } else { choice_score(q, row.word, mode, false) }
+        if score is .Some(n) {
+            let item = row.clone()
+            item.score = n
+            found.push(move item)
+        }
+    }
+    rank_choices(mut found, (a.value("sort-order") ?? "mtime") == "mtime")
+    let out = ""
+    let now = std.sys.Clock.wall().ns / 1000000000
+    for i in 0..std.num.min(found.len(), limit) {
+        let row = found[i]
+        if a.has("records") { out.push("${row.kind}\t") }
+        out.push(row.word)
+        let desc = if row.description.is_empty() { age_text(now, row.modified) } else { clean_description(row.description, true) }
+        if !desc.is_empty() && !a.has("words") { out.push("\t$desc") }
+        out.push("\n")
+        if out.len() > STDIN_CAP { break }
+    }
+    print(out)
+    0
+}
+
+fn choices_from_input(input: str) -> Vec<Choice> {
+    let rows: Vec<Choice> = []
+    for line in input.lines() {
+        let p = index_of(line, B_TAB)
+        if p == 0 { continue }
+        let description = if p < line.len() { line[p + 1..].clone() } else { "" }
+        rows.push(Choice { word: line[..p].clone(), description })
+        if rows.len() >= 16384 { break }
+    }
+    rows
+}
+
+fn git_choices(a: Args) -> Vec<Choice> needs { std.sys.Host } {
+    let out: Vec<Choice> = []
+    let cwd = a.value("cwd") ?? "."
+    let timestamps = !a.has("no-mtime")
+    for mode in ["ref", "stash"] {
+        let cmd = std.sys.command("git")
+        std.sys.in_dir(mut cmd, cwd)
+        std.sys.arg(mut cmd, "--no-optional-locks")
+        if mode == "ref" {
+            std.sys.arg(mut cmd, "for-each-ref")
+            std.sys.arg(mut cmd, "--format=%(refname:short)%09%(creatordate:unix)")
+            for arg in ["refs/heads", "refs/remotes", "refs/tags"] { std.sys.arg(mut cmd, arg) }
+        } else {
+            for arg in ["stash", "list", "--format=%gd%x09%ct"] { std.sys.arg(mut cmd, arg) }
+        }
+        std.sys.timeout(mut cmd, 250000000)
+        let data = try { std.sys.run_bytes(cmd, STDIN_CAP)? } catch { std.sys.IoError { .. } => continue }
+        if data.timed_out { continue }
+        for line in std.text.from_utf8_lossy(data.stdout).lines() {
+            let fields = line.split("\t")
+            if fields.len() != 2 { continue }
+            let stamp: i64 = if timestamps { std.num.parse_i64(fields[1]) ?? 0 } else { 0 }
+            out.push(Choice { kind: mode.clone(), word: fields[0].clone(), modified: stamp })
+        }
+    }
+    out
+}

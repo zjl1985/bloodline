@@ -1,0 +1,80 @@
+namespace bloodline
+
+const REMOTE_LIMIT: u64 = 8388608
+
+fn digest_hex(data: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(data))
+}
+
+fn remote_url(url: str) -> bool {
+    let off: u64 = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { return false }
+    if url.len() <= off || url.byte(off) == B_SLASH || url.len() > 8192 { return false }
+    for b in std.bytes.of_str(url) {
+        if b <= B_SPACE || b == 127u8 { return false }
+    }
+    true
+}
+
+fn remote_name(url: str) -> str {
+    let cut = std.num.min(index_of(url, B_QUESTION), index_of(url, B_HASH))
+    let path = url[..cut].clone()
+    let parts = path.split("/")
+    let leaf = parts[parts.len() - 1]
+    if parts.len() < 4 || leaf.is_empty() || leaf == "." || leaf == ".." || leaf.len() > 240 { return "plugin.zsh" }
+    leaf.clone()
+}
+
+/// Pinning two plugins from the same repo must not change the other's
+/// checkout. Unpinned repositories retain the original directory layout.
+fn plugin_location(p: Plugin) -> str {
+    if p.source is .Remote { url } { return "remotes/${digest_hex(url)}" }
+    let url = clone_url(p.source, p.proto)
+    let base = repo_subdir(url)
+    let pin = wanted_ref(p)
+    if pin.is_empty() { return base }
+    let key = "$url\n${p.branch}\n${p.tag}\n${p.rev}"
+    "pinned/${digest_hex(key)}/$base"
+}
+
+fn file_digest(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, REMOTE_LIMIT)?
+    digest_hex(raw.view_of())
+}
+
+fn install_remote(p: Plugin, url: str, data: str, mode: Mode) -> Installed needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !remote_url(url) { return Installed { error: "remote must be an HTTP(S) URL" } }
+    let root = std.path.join(data, plugin_location(p))
+    let path = std.path.join(root, remote_name(url))
+    if mode == .Lock && exists_path(path) {
+        return Installed { root, url: url.clone(), status: "checked", commit: file_digest(path)? }
+    }
+    let cmd = std.sys.command("curl")
+    let protocols = if url.starts_with("https://") { "=https" } else { "=https,http" }
+    for arg in ["--disable", "--fail", "--silent", "--show-error", "--location", "--globoff", "--proto", protocols.clone(),
+                "--proto-redir", protocols, "--max-time", "30", "--max-filesize", "8388608", "--", url.clone()] {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.timeout(mut cmd, 32000000000)
+    let response = std.sys.run_bytes(cmd, REMOTE_LIMIT)?
+    if response.timed_out || response.truncated || response.status != (.Code { code: 0u8 }) {
+        return Installed { error: "download failed or exceeded the 8 MiB limit" }
+    }
+    if response.stdout.contains(0u8) || (try std.bytes.validate_utf8(response.stdout)).is_err() {
+        return Installed { error: "remote plugin must be UTF-8 shell text" }
+    }
+    let commit = digest_hex(response.stdout)
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.Fs.write_atomic(path, response.stdout)?
+    Installed { root, url: url.clone(), status: "downloaded", commit }
+}
+
+fn remote_locked(p: Plugin, root: str, lock: Lock) -> bool needs { std.sys.Fs } {
+    let .Remote { url } = p.source else { return false }
+    for plugin in lock.plugins {
+        if plugin.name == p.name && plugin.kind == "remote" && plugin.url == url && !plugin.commit.is_empty() {
+            let digest = file_digest(std.path.join(root, remote_name(url))) ?? ""
+            return digest == plugin.commit
+        }
+    }
+    false
+}

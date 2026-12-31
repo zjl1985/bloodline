@@ -1,0 +1,274 @@
+namespace bloodline
+
+const ZSH_SETTINGS: str = r##"
+    # Session controls. All application state stays in this shell. Persistent
+    # choices are the commands in .zshrc, including custom widgets and bindings.
+    typeset -gA _bl_defaults _bl_cfg _bl_types _bl_styles _bl_sgr
+    typeset -ga _bl_messages
+    typeset -gA _bl_profile_total _bl_profile_count _bl_profile_max
+    typeset -gi _bl_profiling=0
+    typeset -g _bl_level=warn _bl_stream='' _bl_tutorial=''
+    _bl_defaults=(
+      auto-close-chars true show-inline-history true show-inline-history-metadata true
+      inline-history-prefer cwd inline-history-prefer-window 1000 select-with-mouse true
+      backend zsh jsonl-path "${XDG_DATA_HOME:-$HOME/.local/share}/bloodline/history.jsonl" load-zsh-history ''
+      auto-suggest true auto-suggest-inline true inline-preview true git-ref-mtime true
+      sort-order mtime num-suggestion-rows 12 fuzzy-mode all use-flycomp true
+      flycomp-output "${XDG_CACHE_HOME:-$HOME/.cache}/bloodline/completions"
+      flycomp-blacklist 'sudo doas exec command env xargs rm mv cp dd' strategy man-page-or-run-help
+      timeout-ms 3000 recurse-limit 3 engine auto sandbox auto set-resize-logic default
+      mode smart change-shape true mouse-debug false key-debug false clear-defaults false
+      set-frame-rate 24 set-idle-frame-rate 0.2 show-animations true matrix-animation off
+      send-shell-integration-codes full enable-extended-key-codes true enable-easter-eggs true
+      set-delayed-startup-ms 150 set-newline-marker '%B%S%#%s%b'
+      default-theme dark cursor-backend terminal style reverse interpolate none
+      interpolate-easing out-cubic effect none effect-speed 1 effect-easing in-out-sine
+    )
+    _bl_types=(
+      auto-close-chars bool show-inline-history bool show-inline-history-metadata bool select-with-mouse bool
+      inline-history-prefer 'global cwd' inline-history-prefer-window count
+      backend 'zsh jsonl flyline bloodline bash' jsonl-path text load-zsh-history optional
+      auto-suggest bool auto-suggest-inline bool inline-preview bool git-ref-mtime bool
+      sort-order 'mtime alphabetical' num-suggestion-rows rows fuzzy-mode 'all none folder-prefixes'
+      use-flycomp bool flycomp-output text flycomp-blacklist text
+      strategy 'man-page run-help man-page-or-run-help man-page-then-run-help'
+      timeout-ms count recurse-limit count engine 'auto builtin flycomp' sandbox bool
+      set-resize-logic 'default auto-cleared reflowed-apart-from-cursor reflowed-all reflowed-all-whitespace-trimmed dont-move-cursor'
+      mode 'smart simple disabled' change-shape bool key-debug bool mouse-debug bool clear-defaults bool
+      set-frame-rate fps set-idle-frame-rate speed show-animations bool matrix-animation matrix
+      send-shell-integration-codes 'none only-prompt-pos full' enable-extended-key-codes bool
+      enable-easter-eggs bool set-delayed-startup-ms count set-newline-marker text
+      default-theme 'light dark' cursor-backend 'terminal bloodline flyline'
+      style text interpolate interpolate interpolate-easing easing effect 'none blink fade'
+      effect-speed speed effect-easing easing
+    )
+    _bl_cfg=("${(@kv)_bl_defaults}")
+    [[ -n ${BLOODLINE_DATA_DIR-} ]] && _bl_cfg[jsonl-path]=$BLOODLINE_DATA_DIR/history.jsonl
+    [[ -n ${BLOODLINE_HISTORY_JSONL-} ]] && _bl_cfg[jsonl-path]=$BLOODLINE_HISTORY_JSONL
+    [[ -n ${BLOODLINE_COMPLETION_DIR-} ]] && _bl_cfg[flycomp-output]=$BLOODLINE_COMPLETION_DIR
+    case ${BLOODLINE_HISTORY_BACKEND:-zsh} in jsonl|flyline|bloodline) _bl_cfg[backend]=jsonl ;; esac
+    case ${BLOODLINE_MOUSE:-smart} in 0|disabled) _bl_cfg[mode]=disabled ;; simple) _bl_cfg[mode]=simple ;; esac
+    [[ ${BLOODLINE_AUTO_SUGGEST:-1} == 0 ]] && _bl_cfg[auto-suggest]=false
+    [[ ${BLOODLINE_AUTO_INLINE:-1} == 0 ]] && _bl_cfg[auto-suggest-inline]=false
+    [[ ${BLOODLINE_ANIMATIONS:-1} == 0 ]] && _bl_cfg[show-animations]=false
+    [[ ${BLOODLINE_SHELL_INTEGRATION:-full} == (none|only-prompt-pos|0) ]] && _bl_cfg[send-shell-integration-codes]=${BLOODLINE_SHELL_INTEGRATION/0/none}
+    [[ ${BLOODLINE_EXTENDED_KEYS:-1} == 0 ]] && _bl_cfg[enable-extended-key-codes]=false
+
+    _bl_error() { print -ru2 -- "bloodline: $*"; return 2 }
+    _bl_log() {
+      local -A levels=(error 1 warn 2 info 3 debug 4 trace 5)
+      (( levels[$1] <= levels[$_bl_level] )) || return 0
+      local line="$EPOCHREALTIME $*"
+      _bl_messages+=("$line")
+      (( $#_bl_messages > 512 )) && _bl_messages[1]=()
+      case $_bl_stream in
+        '') ;;
+        stderr) print -r -u2 -- "$line" ;;
+        terminal) ;;
+        *) print -r -- "$line" >> "$_bl_stream" ;;
+      esac
+      return 0
+    }
+    _bl_log_command() {
+      case $1 in
+        set-level)
+          [[ $2 == (error|warn|info|debug|trace) ]] || { _bl_error 'invalid log level'; return 2; }
+          _bl_level=$2
+          _bl_log "$2" "log level $2" ;;
+        stream)
+          [[ -n $2 ]] || { _bl_error 'specify stderr, terminal, off or a log file'; return 2; }
+          if [[ $2 != (stderr|terminal|off) ]]; then
+            : >> "$2" || return 1
+            (( $#_bl_messages )) && print -rl -- "${_bl_messages[@]}" >> "$2"
+          fi
+          _bl_stream=${2:#off} ;;
+        dump|copy)
+          local lines entry n=512 amount
+          local -F 6 cutoff=0
+          local -a selected
+          if [[ $2 == --last ]]; then
+            case $3 in
+              <1-512>) n=$3 ;;
+              <0-999999>(s|m|h|d))
+                amount=${3[1,-2]}
+                case ${3[-1]} in
+                  m) (( amount*=60 )) ;; h) (( amount*=3600 )) ;; d) (( amount*=86400 )) ;;
+                esac
+                (( cutoff=EPOCHREALTIME-amount )) ;;
+              *) _bl_error 'expected --last N, 5s, 2m, 1h or 1d'; return 2 ;;
+            esac
+          fi
+          local -i start=$(( $#_bl_messages > n ? $#_bl_messages - n + 1 : 1 ))
+          for entry in "${(@)_bl_messages[start,-1]}"; do
+            [[ -n $entry ]] && (( ${entry%% *} >= cutoff )) && selected+=("$entry")
+          done
+          lines="${(F)selected}"
+          if [[ $1 == copy ]]; then _bl_copy "$lines"; else print -r -- "$lines"; fi ;;
+        *) _bl_error 'log expects set-level, stream, dump or copy' ;;
+      esac
+    }
+    _bl_measure() {
+      (( _bl_profiling )) || return 0
+      local -F 4 spent=$(( (EPOCHREALTIME - $2) * 1000.0 ))
+      (( _bl_profile_count[$1]++ ))
+      _bl_profile_total[$1]=$(( ${_bl_profile_total[$1]:-0.0} + spent ))
+      (( spent > ${_bl_profile_max[$1]:-0.0} )) && _bl_profile_max[$1]=$spent
+      return 0
+    }
+    _bl_perf() {
+      case $1 in
+        start) _bl_profile_count=(); _bl_profile_total=(); _bl_profile_max=(); _bl_profiling=1 ;;
+        stop|dump)
+          [[ $1 == stop ]] && _bl_profiling=0
+          local label
+          printf '%-18s %8s %10s %10s\n' widget calls mean-ms max-ms
+          for label in ${(ok)_bl_profile_count}; do
+            printf '%-18s %8d %10.3f %10.3f\n' "$label" "$_bl_profile_count[$label]" \
+              "$(( _bl_profile_total[$label] / _bl_profile_count[$label] ))" "$_bl_profile_max[$label]"
+          done ;;
+        *) _bl_error 'perf expects start, stop or dump' ;;
+      esac
+    }
+
+    _bl_settings() {
+      local k
+      for k in ${(ok)_bl_defaults}; do
+        [[ $1 == --all || $_bl_cfg[$k] != "$_bl_defaults[$k]" ]] || continue
+        printf '%-35s %s\n' "$k" "${(q-)_bl_cfg[$k]}"
+      done
+      for k in ${(ok)_bl_styles}; do
+        printf 'style.%-29s %s\n' "$k" "$_bl_styles[$k]"
+      done
+      for k in ${(ok)_bl_widgets}; do
+        printf 'widget.%-28s %s\n' "$k" "$_bl_widgets[$k]"
+      done
+      if (( $#_bl_custom_keys || $#_bl_remap )); then _bl_key_list '' custom; fi
+      return 0
+    }
+
+    _bl_configure() {
+      emulate -L zsh
+      setopt extendedglob
+      local group=$1 k value kind option REPLY
+      local -a reply
+      shift
+      local -A changes
+      (( $# )) || { _bl_settings --all; return; }
+      while (( $# )); do
+        option=$1
+        shift
+        if [[ $group == suggestions && $option == set-fuzzy-mode ]]; then
+          option=--fuzzy-mode
+        elif [[ $group == suggestions && $option == flycomp ]]; then
+          group=flycomp
+          continue
+        fi
+        [[ $option == --* ]] || { _bl_error "expected an option, got $option"; return 2; }
+        k=${option#--}
+        k=${k%%=*}
+        case $group:$k in
+          key:debug|mouse:debug) k=$group-debug ;;
+          set-cursor:backend) k=cursor-backend ;;
+          global:set-mouse-mode) k=mode ;;
+          flycomp:no-sandbox) k=sandbox; option=--sandbox=false ;;
+          flycomp:enabled|flycomp:enable) k=use-flycomp ;;
+          flycomp:output|flycomp:output-dir) k=flycomp-output ;;
+          flycomp:blacklist) k=flycomp-blacklist ;;
+        esac
+        kind=$_bl_types[$k]
+        [[ -n $kind ]] || { _bl_error "unknown setting $option"; return 2; }
+        if [[ $option == *=* ]]; then
+          value=${option#*=}
+        elif [[ $kind == bool && $1 != (true|false|1|0|on|off) ]]; then
+          value=true
+        elif [[ $kind == matrix && ( $# == 0 || $1 == --* ) ]]; then
+          value=on
+        elif [[ $kind == optional && ( $# == 0 || $1 == --* ) ]]; then
+          value=$HOME/.zsh_history
+        elif [[ $k == send-shell-integration-codes && ( $# == 0 || $1 == --* ) ]]; then
+          value=full
+        elif (( $# )); then
+          value=$1
+          shift
+          if [[ $k == flycomp-blacklist ]]; then
+            while (( $# )) && [[ $1 != --* ]]; do value+=" $1"; shift; done
+          fi
+        else
+          _bl_error "missing value for $option"; return 2
+        fi
+        case $kind in
+          bool)
+            case $value in
+              true|on|1) value=true ;;
+              false|off|0) value=false ;;
+              *) _bl_error "$option takes true or false"; return 2 ;;
+            esac ;;
+          rows) [[ $value == <1-100> ]] ;;
+          fps) [[ $value == <1-120> ]] ;;
+          count) [[ $value == <0-1000000> ]] ;;
+          matrix) [[ $value == (on|off|<0-86400>) ]] ;;
+          interpolate|speed)
+            [[ $kind == interpolate && $value == none ]] ||
+              { [[ $value == (<->|<->.<->|.<->) ]] && (( value > 0 && value <= 120 )); } ;;
+          easing) [[ $value == (linear|(in|out|in-out)-(sine|quad|cubic|quart|quint|expo|circ|back|elastic|bounce)) ]] ;;
+          text|optional) true ;;
+          *) [[ " $kind " == *" $value "* && -n $value && $value != *' '* ]] ;;
+        esac || { _bl_error "invalid value for $option: $value"; return 2; }
+        case $k:$value in
+          backend:flyline|backend:bloodline) value=jsonl ;;
+          backend:bash) value=zsh ;;
+          cursor-backend:flyline) value=bloodline ;;
+          style:*) _bl_parse_style "$value" || { _bl_error "invalid cursor style $value"; return 2; } ;;
+        esac
+        changes[$k]=$value
+      done
+      for k in ${(k)changes}; do _bl_cfg[$k]=$changes[$k]; done
+      if [[ -v 'changes[set-newline-marker]' ]]; then
+        local _bl_expanded
+        _bl_template "${_bl_cfg[set-newline-marker]//\%/%%}"
+        PROMPT_EOL_MARK=$_bl_expanded
+      fi
+      if [[ -v 'changes[style]' ]]; then
+        _bl_parse_style "$_bl_cfg[style]"
+        _bl_styles[cursor]=$REPLY
+        _bl_sgr[cursor]=$reply[1]
+      fi
+      if [[ -v 'changes[mode]' ]]; then _bl_mouse_paused=0; fi
+      [[ $_bl_cfg[backend] == jsonl ]] && _bl_session_init
+      _bl_log debug "updated $group settings"
+      return 0
+    }
+
+    _bl_command() {
+      emulate -L zsh
+      setopt extendedglob
+      local sub=$1
+      if [[ $2 == (--help|-h) || $3 == --help || $sub == (help|-h|--help) ]]; then
+        command "$_bloodline_bin" "$@"
+        return
+      fi
+      shift 2>/dev/null
+      case $sub in
+        settings) _bl_settings "$@" ;;
+        key) if [[ $1 == --* ]]; then _bl_configure key "$@"; else _bl_key_command "$@"; fi ;;
+        create-prompt-widget) _bl_widget_add "$@" ;;
+        set-style) _bl_set_style "$@" ;;
+        editor|suggestions|mouse|set-cursor) _bl_configure "$sub" "$@" ;;
+        --version) command "$_bloodline_bin" version ;;
+        --*) _bl_configure global "$sub" "$@" ;;
+        history)
+          case $1 in
+            --backend*|--jsonl-path*) _bl_configure history "$@" ;;
+            import|list) command "$_bloodline_bin" history "$1" --jsonl-path "$_bl_cfg[jsonl-path]" "${@:2}" ;;
+            '') local -a reply; _bl_history_args; command "$_bloodline_bin" history "${reply[@]}" --histfile "$HISTFILE" ;;
+            *) command "$_bloodline_bin" history "$@" ;;
+          esac ;;
+        log) _bl_log_command "$@" ;;
+        perf) _bl_perf "$@" ;;
+        run-tutorial) if [[ $1 == false ]]; then _bl_tutorial=''; else _bl_tutorial=1; fi ;;
+        version) if [[ $1 == --copy ]]; then _bl_copy "$(command "$_bloodline_bin" version)"; else command "$_bloodline_bin" version; fi ;;
+        '') command "$_bloodline_bin" help ;;
+        *) command "$_bloodline_bin" "$sub" "$@" ;;
+      esac
+    }
+"##

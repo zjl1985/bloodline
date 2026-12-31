@@ -32,7 +32,9 @@ fn index_of(s: str, c: u8) -> u64 {
 fn takes_value(name: str) -> bool {
     match name {
         "histfile" | "query" | "limit" | "rows" | "out-fd" | "profile" | "config-file" | "data-dir" | "status" | "duration-ms" | "cwd" | "aliases" | "builtins" | "functions" | "entries" => true,
-        "github" | "gist" | "git" | "local" | "inline" | "proto" | "rev" | "tag" | "branch" | "dir" | "use" | "apply" | "profiles" => true,
+        "fps" | "variables" | "binding" | "previous" | "cache-dir" | "engine" | "fuzzy-mode" | "sort-order" | "strategy" | "timeout-ms" | "recurse-limit" => true,
+        "backend" | "jsonl-path" | "prefer" | "prefer-window" | "id" | "session" | "host" | "pipestatus" | "extra-histfile" | "format" => true,
+        "github" | "gist" | "git" | "remote" | "hook" | "local" | "inline" | "proto" | "rev" | "tag" | "branch" | "dir" | "use" | "apply" | "profiles" => true,
         _ => false,
     }
 }
@@ -64,8 +66,10 @@ pub fn parse_args(args: [str]) -> Args {
         } else {
             let j: u64 = 1
             while j < a.len() {
-                opts.push(Opt { name: a[j..j + 1].clone(), value: "" })
+                let start = j
                 j += 1
+                while j < a.len() && !a.is_char_boundary(j) { j += 1 }
+                opts.push(Opt { name: a[start..j].clone(), value: "" })
             }
         }
         i += 1
@@ -109,10 +113,14 @@ usage: bloodline <command> [options] [--] [text]
 commands:
   init zsh              print the zsh integration script
   highlight [text]      print region_highlight entries for a command line
+  complete <command>    generate, rank and inspect completion candidates
   suggest [text]        print the best history continuation for a prefix
   history               fuzzy history search; prints the selected command
-  prompt left|right     print the left or right prompt
+  prompt left|right|both  print a prompt or both halves for ZLE
   plugin <subcommand>   manage zsh plugins (sheldon-compatible plugins.toml)
+  time [--format FMT]   print Unix nanoseconds or a formatted local time
+  changelog             display changes in this build
+  upgrade               show build and upgrade instructions
   version               print the version
   help                  print this help
 
@@ -132,6 +140,7 @@ options:
   --aliases LIST     alias names, newline-separated
   --builtins LIST    builtin names, newline-separated
   --functions LIST   function names, newline-separated
+  --variables LIST   known parameter names, newline-separated
 
 environment:
   BLOODLINE_ALIASES      alias names, colon-separated
@@ -147,6 +156,9 @@ Prints what the most recent history entry that starts with the text still needs 
 complete it, or nothing when there is no such entry.
 
 options:
+  --backend jsonl  use a shared journal (--jsonl-path FILE, --cwd DIR)
+  --prefer cwd|global   prioritise the current directory or use recency
+  --prefer-window N     search N entries for local commands (default 1000)
   --stdin          read NUL-terminated entries (newest first) from standard input and
                    search them before the history file
   --histfile PATH  last 512 KiB of history (default: $HISTFILE, then ~/.zsh_history)
@@ -258,11 +270,18 @@ fn cmd_highlight(a: Args) -> u8 needs { std.sys.Host } {
     for f in name_list(a.value("functions") ?? "") {
         known.push(f.clone())
     }
-    print(highlight_line(line, aliases, mut known, Theme.from_env()))
+    let spans = highlight_spans(line, aliases, mut known, variable_names(a))
+    print(render(line, spans, Theme.from_env()))
     0
 }
 
-fn highlight_line(line: str, aliases: [str], mut known: Vec<str>, theme: Theme) -> str needs { std.sys.Host } {
+fn variable_names(a: Args) -> Set<str> {
+    let names = Set.new<str>()
+    for word in name_list(a.value("variables") ?? "") { names.insert(word.clone()) }
+    names
+}
+
+fn highlight_spans(line: str, aliases: [str], mut known: Vec<str>, variables: Set<str>) -> Vec<Span> needs { std.sys.Host } {
     let spans = resolve_paths(line, lex(line, aliases), { p => path_exists(p) })
     let spans = resolve_commands(line, spans, known, { n => in_path(n) })
     // Once resolved, an executable stays known until the end of this line.
@@ -273,7 +292,8 @@ fn highlight_line(line: str, aliases: [str], mut known: Vec<str>, theme: Theme) 
             if literal_word(name) && !known.contains(name) { known.push(name.clone()) }
         }
     }
-    render(line, spans, theme)
+    resolve_parameters(line, mut spans, variables)
+    spans
 }
 
 /// Keep only complete entries from the end of a regular history file.
@@ -295,6 +315,19 @@ fn history_tail(path: str, cap: u64) -> Vec<u8> needs { std.sys.Fs } fails { std
     []
 }
 
+fn history_file(a: Args) -> Vec<u8> needs { std.sys.Host } {
+    if a.has("no-file") { return [] }
+    let raw: Vec<u8> = []
+    if a.value("extra-histfile") is .Some(p) {
+        raw = history_tail(p, HISTORY_CAP) ?? Vec.new<u8>()
+        raw.push(B_NL)
+    }
+    if !uses_journal(a) {
+        raw.append_move(move (history_tail(history_path(a), HISTORY_CAP) ?? Vec.new<u8>()))
+    }
+    raw
+}
+
 fn cmd_edit(a: Args) -> u8 needs { std.sys.Host } {
     if a.has("help") { print("Private ZLE worker. Use bloodline init zsh.\n"); return 0 }
     try { edit_loop(a)?; 0 } catch { std.sys.IoError { .. } => 1 }
@@ -307,12 +340,11 @@ fn cmd_suggest(a: Args) -> u8 needs { std.sys.Host } {
     }
     let prefix = a.text()
     if prefix.is_empty() { return 0 }
-    let recent: Vec<str> = if a.has("stdin") { parse_nul(read_stdin().view_of()) } else { [] }
-    let hit = suggest(prefix, recent, [])
-    if !hit.is_empty() { print(hit); return 0 }
-    let raw: Vec<u8> = try { history_tail(history_path(a), HISTORY_CAP)? } catch { std.sys.IoError { .. } => Vec.new<u8>() }
-    let s = suggest_in(raw, prefix)
-    if !s.is_empty() { print(s) }
+    let items = read_journal(a)
+    let recent = journal_suggestions(items, a)
+    if a.has("stdin") { recent.append_move(move parse_nul(read_stdin().view_of())) }
+    let hit = suggest(prefix, recent, history_file(a))
+    if !hit.is_empty() { print(hit) }
     0
 }
 
@@ -365,11 +397,11 @@ subcommands:
   info NAME            show one plugin in detail
 
 sources (add):
-  --github OWNER/REPO   --gist ID   --git URL   --local DIR   --inline CODE
+  --github OWNER/REPO   --gist ID   --git URL   --remote URL   --local DIR   --inline CODE
 
 plugin options (add):
   --proto https|ssh|git  --rev SHA  --tag TAG  --branch NAME  --dir PATH
-  --use GLOB  --apply TEMPLATE  --profiles NAME
+  --use GLOB  --apply TEMPLATE  --profiles NAME  --hook NAME=CODE
 
 common options:
   --profile NAME       only plugins of this profile
@@ -559,6 +591,7 @@ fn plugin_info(a: Args, paths: Paths) -> u8 needs { std.sys.Host } {
         if !p.dir.is_empty() { print("dir:      ${p.dir}\n") }
         if !p.use_globs.is_empty() { print("use:      ${std.text.join(p.use_globs, ", ")}\n") }
         if !p.apply.is_empty() { print("apply:    ${std.text.join(p.apply, ", ")}\n") }
+        for (key, _) in p.hooks { print("hook:     $key\n") }
         if !p.profiles.is_empty() { print("profiles: ${std.text.join(p.profiles, ", ")}\n") }
         print("active:   ${is_active(p, paths.profile)}\n")
         let lock = read_lock(lock_path(paths.data, paths.profile))
@@ -588,6 +621,11 @@ fn plugin_add(a: Args, config: str) -> u8 needs { std.sys.Host } {
         fields.push(("git", toml.format_toml_string(v)))
         sources += 1
     }
+    if a.value("remote") is .Some(v) {
+        if !remote_url(v) { return die("plugin add: --remote expects an HTTP(S) URL") }
+        fields.push(("remote", toml.format_toml_string(v)))
+        sources += 1
+    }
     if a.value("local") is .Some(v) {
         fields.push(("local", toml.format_toml_string(v)))
         sources += 1
@@ -596,7 +634,7 @@ fn plugin_add(a: Args, config: str) -> u8 needs { std.sys.Host } {
         fields.push(("inline", toml.format_toml_string(v)))
         sources += 1
     }
-    if sources != 1 { return die("plugin add: expected exactly one of --github, --gist, --git, --local, --inline") }
+    if sources != 1 { return die("plugin add: expected exactly one of --github, --gist, --git, --remote, --local, --inline") }
     let refs: u64 = 0
     if a.value("rev") is .Some(v) {
         fields.push(("rev", toml.format_toml_string(v)))
@@ -610,7 +648,19 @@ fn plugin_add(a: Args, config: str) -> u8 needs { std.sys.Host } {
         fields.push(("branch", toml.format_toml_string(v)))
         refs += 1
     }
+    if a.has("remote") && (refs > 0 || a.has("dir")) { return die("plugin add: --remote cannot specify dir or git refs") }
     if refs > 1 { return die("plugin add: --rev, --tag and --branch are mutually exclusive") }
+    if a.has("hook") {
+        let hooks: Vec<str> = []
+        for hook in a.values("hook") {
+            let eq = index_of(hook, B_EQ)
+            if eq == 0 || eq == hook.len() { return die("plugin add: --hook expects NAME=CODE") }
+            let key = hook[..eq].clone()
+            let code = hook[eq + 1..].clone()
+            hooks.push("${toml.format_toml_string(key)} = ${toml.format_toml_string(code)}")
+        }
+        fields.push(("hooks", "{ ${std.text.join(hooks, ", ")} }"))
+    }
     if a.value("proto") is .Some(v) { fields.push(("proto", toml.format_toml_string(v))) }
     if a.value("dir") is .Some(v) { fields.push(("dir", toml.format_toml_string(v))) }
     if !a.values("use").is_empty() { fields.push(("use", toml_string_array(a.values("use")))) }
@@ -710,14 +760,14 @@ fn plugin_sync(a: Args, paths: Paths, mode: Mode) -> u8 needs { std.sys.Host } {
         let where = match p.source {
             .Local { path } => expand_tilde(path, paths.home),
             .Inline { .. } => "",
-            _ => repo_subdir(clone_url(p.source, p.proto)),
+            _ => plugin_location(p),
         }
         lock.plugins.push(LockedPlugin { name: p.name.clone(), kind: source_kind(p.source), url: r.url.clone(), commit: r.commit.clone(), dir: where })
     }
     if failed > 0 { return 1 }
     let text = std.json.encode(lock)
     text.push("\n")
-    if !write_file(path, text) { return 1 }
+    if !ensure_dir(path) || !write_file(path, text) { return 1 }
     std.sys.Stdio.eprintln("LOCKED $path")
     0
 }
@@ -728,6 +778,7 @@ fn plugin_source(paths: Paths) -> u8 needs { std.sys.Host } {
         .None => { return 1 }
     }
     show_warnings(cfg)
+    let lock = read_lock(lock_path(paths.data, paths.profile))
     let lines: Vec<str> = []
     let missing: Vec<str> = []
     for p in cfg.plugins {
@@ -736,49 +787,56 @@ fn plugin_source(paths: Paths) -> u8 needs { std.sys.Host } {
             std.sys.Stdio.eprintln("bloodline: plugin '${p.name}': $reason; skipping it")
             continue
         }
-        if p.source is .Inline { code } {
-            let inline = if p.apply.is_empty() { inline_script(code, cfg.apply) } else { inline_script(code, p.apply) }
-            for t in inline.unsupported {
-                std.sys.Stdio.eprintln("bloodline: plugin '${p.name}': template '$t' is not supported for inline code; skipping it")
-            }
-            for l in inline.lines {
-                lines.push(l.clone())
-            }
-            continue
-        }
+        if !dir_is_safe(p.dir) { return die("plugin '${p.name}': unsafe dir") }
         let root = plugin_root(p, paths.data, paths.home)
-        if !is_dir(root) {
-            missing.push(p.name.clone())
-            continue
+        let files: Vec<str> = []
+        if !(p.source is .Inline { .. }) {
+            if !is_dir(root) { missing.push(p.name.clone()); continue }
+            if p.source is .Remote { .. } && !remote_locked(p, root, lock) {
+                return die("plugin '${p.name}': remote file missing from lock or modified; run 'bloodline plugin update ${p.name}'")
+            }
+            // Only walk a directory if an active template reads files.
+            let apply = if p.apply.is_empty() { cfg.apply.view_of() } else { p.apply.view_of() }
+            let needs_files = false
+            for t in apply {
+                if named_value(cfg.templates, t) is .Some(text) {
+                    if text.contains("files") { needs_files = true }
+                } else if t == "source" || t == "defer" { needs_files = true }
+            }
+            if needs_files {
+                if p.source is .Remote { url } {
+                    let file = remote_name(url)
+                    if p.use_globs.is_empty() { files.push(file.clone()) }
+                    else {
+                        for pattern in p.use_globs {
+                            if glob_match(pattern, file) { files.push(file.clone()); break }
+                        }
+                    }
+                } else { files = plugin_files(p, root, cfg.match_globs) }
+            }
         }
-        // Only the templates that source files need the file list.
-        let needs_files = false
-        for t in p.apply {
-            if t == "source" || t == "defer" { needs_files = true }
+        let .Some(script) = configured_script(p, root, files, cfg) else {
+            return die("plugin '${p.name}': invalid or unsupported template expression")
         }
-        for t in cfg.apply {
-            if t == "source" || t == "defer" { needs_files = true }
+        for t in script.unsupported {
+            std.sys.Stdio.eprintln("bloodline: plugin '${p.name}': unknown template '$t'; skipping it")
         }
-        let files: Vec<str> = if needs_files { plugin_files(p, root, cfg.match_globs) } else { [] }
-        let s = if p.apply.is_empty() { plugin_script(root, files, cfg.apply) } else { plugin_script(root, files, p.apply) }
-        for t in s.unsupported {
-            std.sys.Stdio.eprintln("bloodline: plugin '${p.name}': template '$t' is not supported; skipping it")
-        }
-        for l in s.lines {
-            lines.push(l.clone())
-        }
+        for line in script.lines { lines.push(line.clone()) }
     }
     if !missing.is_empty() {
         std.sys.Stdio.eprintln("bloodline: not installed: ${std.text.join(missing, ", ")} (run 'bloodline plugin lock')")
         return 1
     }
-    for l in lines {
-        print("$l\n")
-    }
+    for line in lines { print("$line\n") }
     0
 }
 
 const HELP_HISTORY: str = r#"usage: bloodline history [--entries FILE] [--histfile PATH] [--query TEXT] [--out-fd N]
+
+       bloodline history import [PATH] [--jsonl-path FILE]   import zsh, Bash, JSONL or Atuin SQLite
+       bloodline history list [--limit N] [--null|--json]    list shared history, newest first
+       bloodline history start [--cwd DIR] [--host HOST] [--session UUID] < command.txt
+       bloodline history end --id ID [--status CODE] [--pipestatus LIST]
 
 Shows a full-screen fuzzy search over the shell history and prints the selected command.
 The terminal is read from standard input and drawn on standard output.
@@ -787,6 +845,9 @@ options:
   --entries FILE   read NUL-terminated entries (newest first) from FILE and put them
                    before the history file
   --histfile PATH  last 512 KiB of history (default: $HISTFILE, then ~/.zsh_history)
+  --backend zsh|jsonl   use shell history or a shared JSONL journal
+  --jsonl-path FILE     JSONL location (default: $XDG_DATA_HOME/bloodline/history.jsonl)
+  --extra-histfile PATH read a second shell history file
   --query TEXT     start with this query
   --out-fd N       write the selection to this file descriptor instead of standard output
 "#
@@ -796,6 +857,7 @@ fn cmd_history(a: Args) -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitClea
         print(HELP_HISTORY)
         return 0
     }
+    if !a.rest.is_empty() { return journal_command(a) }
     let recent: Vec<str> = match a.value("entries") {
         .Some(path) => {
             let bytes: Vec<u8> = try { std.bytes.Bytes.into_vec(move std.sys.Fs.read_regular_bounded(path, HISTORY_CAP)?) } catch { std.sys.IoError { .. } => Vec.new<u8>() }
@@ -803,13 +865,15 @@ fn cmd_history(a: Args) -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitClea
         }
         .None => [],
     }
-    let raw: Vec<u8> = try { history_tail(history_path(a), HISTORY_CAP)? } catch { std.sys.IoError { .. } => Vec.new<u8>() }
-    let all = recent
+    let raw = history_file(a)
+    let items = read_journal(a)
+    let all = journal_candidates(items, "", 0)
+    all.append_move(move recent)
     all.append_move(move unique_newest_first(picker_history(raw)))
     let entries = unique_in_order(all)
     if entries.is_empty() { return die("history: there is nothing to search") }
     let query = a.value("query") ?? ""
-    match pick(move entries, move query) {
+    match pick_history(move entries, move query, items, a) {
         .Some(text) => {
             let fd_text = a.value("out-fd") ?? ""
             if fd_text.is_empty() {
@@ -831,21 +895,48 @@ fn cmd_history(a: Args) -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitClea
     }
 }
 
+fn cmd_time(a: Args) -> u8 needs { std.sys.Host } {
+    if a.has("help") { print("usage: bloodline time [--format FORMAT]\n"); return 0 }
+    let now = std.sys.Clock.wall()
+    if a.value("format") is .Some(fmt) {
+        let offset = std.sys.Clock.zone_offset(now) ?? 0
+        let s = clock_format(now, offset, fmt)
+        print("$s\n")
+    } else {
+        print("${now.ns}\n")
+    }
+    0
+}
+
 fn cmd_init(a: Args) -> u8 needs { std.sys.Host } {
     let shell = if a.rest.is_empty() { "zsh" } else { a.rest[0].clone() }
     if shell != "zsh" { return die("init: only zsh is supported") }
-    print(ZSH_INIT)
+    let binary = std.sys.Process.self_path() ?? "bloodline"
+    print(ZSH_INIT.replace("__BLOODLINE_SELF__", shell_quote(binary)))
+    print(ZSH_SETTINGS)
+    print(ZSH_STYLE)
+    print(ZSH_HISTORY)
+    print(ZSH_WIDGETS)
+    print(ZSH_PROMPT)
+    print(ZSH_MENU)
+    print(ZSH_CURSOR)
+    print(ZSH_TERMINAL)
+    print(ZSH_KEYS)
+    print(ZSH_ACTIONS)
+    print(ZSH_RUNTIME)
+    print(ZSH_READY)
     0
 }
 
 fn cmd_plugin(a: Args) -> u8 needs { std.sys.Host } {
     if a.has("help") || a.rest.is_empty() {
         print(HELP_PLUGIN)
-        return if a.rest.is_empty() { 2 } else { 0 }
+        return if a.has("help") { 0 } else { 2 }
     }
     let sub = a.rest[0].clone()
     let home = std.sys.Env.var("HOME") ?? ""
     let profile = a.value("profile") ?? std.sys.Env.var("BLOODLINE_PROFILE") ?? ""
+    if profile.contains("/") || profile.contains("\\") { return die("plugin: invalid profile name") }
     let config = plugin_config_path(a.value("config-file"), home)
     let data = plugin_data_path(a.value("data-dir"), home)
     if sub != "init" && sub != "add" && !exists_path(config) {
@@ -869,6 +960,7 @@ fn cmd_plugin(a: Args) -> u8 needs { std.sys.Host } {
 pub fn run(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
     if args.is_empty() {
         print(USAGE)
+        print(SESSION_HELP)
         return 0
     }
     let cmd = args[0].clone()
@@ -876,7 +968,30 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitC
     for i in 1..args.len() {
         rest.push(args[i].clone())
     }
+    if cmd == "help" && !rest.is_empty() {
+        rest.push("--help")
+        return run(rest)
+    }
+    let help = session_help(cmd)
+    if !help.is_empty() && (rest.contains("--help") || rest.contains("-h")) {
+        print(help)
+        return 0
+    }
+    for i in 0..rest.len() {
+        if rest[i] == "-h" && !rest.slice(0, i).contains("--") { rest[i] = "--help" }
+    }
     match cmd {
+        "changelog" => {
+            print("bloodline $VERSION\nNew editor menu and completion synthesis, shared JSONL history, rich prompts,\nmouse selection and tooltips, themes, cursor effects and configurable keys.\n")
+            0
+        }
+        "upgrade" => {
+            print("Update your bloodline checkout, then run:\n  blood check && blood test\n  blood build --release --opt z -o ./bin/bloodline\nReplace the binary on PATH and start a new zsh session.\n")
+            0
+        }
+        "pulse" => frame_source(parse_args(rest)),
+        "complete" => cmd_complete(parse_args(rest)),
+        "time" => cmd_time(parse_args(rest)),
         "edit" => cmd_edit(parse_args(rest)),
         "highlight" => cmd_highlight(parse_args(rest)),
         "suggest" => cmd_suggest(parse_args(rest)),
@@ -890,9 +1005,11 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitC
         }
         "help" | "--help" | "-h" => {
             print(USAGE)
+            print(SESSION_HELP)
             0
         }
         _ => {
+            if !help.is_empty() { return session_command(cmd, rest) }
             std.sys.Stdio.eprintln("bloodline: unknown command '$cmd'")
             std.sys.Stdio.eprintln("run 'bloodline help' for the list of commands")
             2

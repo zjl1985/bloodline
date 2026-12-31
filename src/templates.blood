@@ -1,0 +1,194 @@
+namespace bloodline
+
+// A small interpreter for the source templates in plugins.toml. Keep the
+// program and its data separate. A filename containing {{ ... }} must never
+// become another placeholder, nor should it become shell source.
+fn named_value(entries: [(str, str)], key: str) -> Option<str> {
+    for (k, v) in entries {
+        if k == key { return .Some(v.clone()) }
+    }
+    .None
+}
+
+struct TemplatePart {
+    pub kind: str,
+    pub body: str,
+    pub quote: u8 = 0u8,
+}
+
+fn template_parts(text: str) -> Option<Vec<TemplatePart>> {
+    let out: Vec<TemplatePart> = []
+    let i: u64 = 0
+    let start: u64 = 0
+    let quote = 0u8
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == B_LBRACE && i + 1 < text.len() && (text.byte(i + 1) == B_LBRACE || text.byte(i + 1) == B_PERCENT) {
+            let expression = text.byte(i + 1) == B_LBRACE
+            let close = if expression { "}}" } else { "%}" }
+            let end = text.find_from(close, i + 2) ?? text.len()
+            if end == text.len() { return .None }
+            if i > start { out.push(TemplatePart { kind: "text", body: text[start..i].clone() }) }
+            let body = text[i + 2..end].clone().trim()
+            let kind = if expression { "value" } else { body[..index_of(body, B_SPACE)].clone() }
+            out.push(TemplatePart { kind, body, quote })
+            i = end + 2
+            start = i
+            continue
+        }
+        if c == B_BACKSLASH && quote != B_SQUOTE { i += 2; continue }
+        if c == B_DQUOTE || c == B_SQUOTE {
+            if quote == c { quote = 0u8 } else if quote == 0u8 { quote = c }
+        }
+        i += 1
+    }
+    if start < text.len() { out.push(TemplatePart { kind: "text", body: text[start..].clone() }) }
+    .Some(out)
+}
+
+struct TemplateContext {
+    pub name: str,
+    pub dir: str,
+    pub files: Vec<str>,
+    pub hooks: Vec<(str, str)>,
+    pub inline: str,
+}
+
+fn template_expr(ctx: TemplateContext, part: TemplatePart, item: u64, variable: str) -> Option<str> {
+    let expr = part.body.split("|")
+    let key = expr[0].trim()
+    let literal = true
+    let value = if key == "dir" { ctx.dir.clone() }
+        else if key == "name" { ctx.name.clone() }
+        else if key == variable && item < ctx.files.len() { ctx.files[item].clone() }
+        else if key == "inline" { literal = false; ctx.inline.clone() }
+        else if key == "loop.index" { literal = false; "${item+1}" }
+        else if key == "loop.index0" { literal = false; "$item" }
+        else if key == "files" {
+            literal = false
+            let names: Vec<str> = []
+            for file in ctx.files { names.push(shell_quote(file)) }
+            std.text.join(names, " ")
+        }
+        else if key.starts_with("hooks.") || key.starts_with("hooks?.") {
+            literal = false
+            let at = index_of(key, DOT)
+            let hook = key[at + 1..].clone()
+            named_value(ctx.hooks, hook) ?? ""
+        } else { return .None }
+    let nl = false
+    for i in 1..expr.len() {
+        let filter = expr[i].trim()
+        match filter {
+            "nl" => nl = true,
+            "trim" => value = value.trim(),
+            "quote" => { literal = false; value = shell_quote(value) }
+            "lower" => value = std.text.ascii_lower_str(value),
+            _ => return .None,
+        }
+    }
+    if literal {
+        if part.quote == B_DQUOTE { value = double_quote(value) }
+        else if part.quote == B_SQUOTE { value = value.replace("'", "'\\''") }
+        else { value = shell_quote(value) }
+    }
+    if nl && !value.is_empty() && !value.ends_with("\n") { value.push("\n") }
+    .Some(value)
+}
+
+fn template_truth(ctx: TemplateContext, key: str, item: u64) -> Option<bool> {
+    let negated = key.starts_with("not ")
+    let name = if negated { key[4..].clone() } else { key.clone() }
+    let yes = if name == "files" { !ctx.files.is_empty() }
+        else if name == "loop.first" { item == 0 }
+        else if name == "loop.last" { item + 1 == ctx.files.len() }
+        else if name.starts_with("hooks.") || name.starts_with("hooks?.") {
+            let at = index_of(name, DOT)
+            !(named_value(ctx.hooks, name[at + 1..].clone()) ?? "").is_empty()
+        } else { return .None }
+    .Some(yes != negated)
+}
+
+fn template_range(ctx: TemplateContext, parts: [TemplatePart], begin: u64, end: u64,
+                  item: u64, variable: str, depth: u64, mut out: str, mut budget: u64) -> bool {
+    if depth > 16 { return false }
+    let i = begin
+    while i < end {
+        if budget == 0 || out.len() > 8388608 { return false }
+        budget -= 1
+        let part = parts[i]
+        if part.kind == "text" { out.push(part.body); i += 1; continue }
+        if part.kind == "value" {
+            let .Some(value) = template_expr(ctx, part, item, variable) else { return false }
+            out.push(value)
+            i += 1
+            continue
+        }
+        if part.kind != "for" && part.kind != "if" { return false }
+        let j = i + 1
+        let level: u64 = 0
+        let other = end
+        while j < end {
+            let kind = parts[j].kind
+            if kind == "for" || kind == "if" { level += 1 }
+            if kind == "endfor" || kind == "endif" {
+                if level == 0 { break }
+                level -= 1
+            }
+            if kind == "else" && level == 0 { other = j }
+            j += 1
+        }
+        if j == end || parts[j].kind != "end${part.kind}" { return false }
+        if part.kind == "for" {
+            let fields = std.text.split_whitespace(part.body)
+            if fields.len() != 4 || fields[2] != "in" || fields[3] != "files" || other != end { return false }
+            for k in 0..ctx.files.len() {
+                if !template_range(ctx, parts, i + 1, j, k, fields[1], depth + 1, mut out, mut budget) { return false }
+            }
+        } else {
+            if part.body.len() < 4 { return false }
+            let .Some(yes) = template_truth(ctx, part.body[3..].clone().trim(), item) else { return false }
+            let left = if yes { i + 1 } else if other < j { other + 1 } else { j }
+            let right = if yes && other < j { other } else { j }
+            if !template_range(ctx, parts, left, right, item, variable, depth + 1, mut out, mut budget) { return false }
+        }
+        i = j + 1
+    }
+    true
+}
+
+fn custom_template(ctx: TemplateContext, text: str) -> Option<str> {
+    let .Some(parts) = template_parts(text) else { return .None }
+    let out = ""
+    let budget: u64 = 100000
+    if !template_range(ctx, parts, 0, parts.len(), 0, "", 0, mut out, mut budget) { return .None }
+    .Some(out)
+}
+
+fn configured_script(p: Plugin, root: str, files: [str], cfg: Config) -> Option<Script> {
+    let script = Script {}
+    let apply = if p.apply.is_empty() { cfg.apply.view_of() } else { p.apply.view_of() }
+    if p.hooks.is_empty() && cfg.templates.is_empty() {
+        if p.source is .Inline { code } { return .Some(inline_script(code, apply)) }
+        return .Some(plugin_script(root, files, apply))
+    }
+    let inline = match p.source { .Inline { code } => code.clone(), _ => "" }
+    for name in apply {
+        if named_value(cfg.templates, name) is .Some(text) {
+            let paths: Vec<str> = []
+            for file in files { paths.push(std.path.join(root, file)) }
+            let ctx = TemplateContext { name: p.name.clone(), dir: root.clone(), files: paths, hooks: p.hooks.clone(), inline: inline.clone() }
+            let .Some(code) = custom_template(ctx, text) else { return .None }
+            script.lines.append_move(move code.lines())
+            continue
+        }
+        let source = name == "source" || name == "defer"
+        if source && named_value(p.hooks, "pre") is .Some(code) { script.lines.push(code.clone()) }
+        if p.source is .Inline { .. } {
+            if name == "source" { script.lines.append_move(move inline.lines()) }
+            else { script.unsupported.push(name.clone()) }
+        } else { apply_template(mut script, name, root, files) }
+        if source && named_value(p.hooks, "post") is .Some(code) { script.lines.push(code.clone()) }
+    }
+    .Some(script)
+}

@@ -1,0 +1,139 @@
+namespace bloodline
+
+// Small amounts of state keep data in compound shell constructs from being
+// mistaken for commands. These routines only scan text and never expand it.
+struct HereDocument {
+    pub delimiter: str,
+    pub tabs: bool,
+    pub quoted: bool,
+}
+
+fn unquote_delimiter(move word: str) -> str {
+    word.replace("'", "").replace("\"", "").replace("\\", "")
+}
+
+fn here_data(line: str, from: u64, docs: [HereDocument], mut spans: Vec<Span>) -> u64 {
+    let p = from
+    for doc in docs {
+        let start = p
+        let end = p
+        let matched = false
+        while p < line.len() {
+            end = line.find_from("\n", p) ?? line.len()
+            let marker = p
+            if doc.tabs { while marker < end && line.byte(marker) == B_TAB { marker += 1 } }
+            if line[marker..end] == doc.delimiter { matched = true; break }
+            p = if end < line.len() { end + 1 } else { end }
+        }
+        if p > start {
+            spans.push(Span { start, end: p, kind: .Quoted })
+            if !doc.quoted {
+                let body = line[..p].clone()
+                let j = start
+                while j < p {
+                    let c = line.byte(j)
+                    if c == B_BACKSLASH { j += 2; continue }
+                    if c == B_DOLLAR {
+                        j = scan_dollar(body, j, mut spans)
+                    } else { j += 1 }
+                }
+            }
+        }
+        if !matched { return p }
+        spans.push(Span { start: p, end, kind: .Redir })
+        p = if end < line.len() { end + 1 } else { end }
+    }
+    p
+}
+
+fn case_end(line: str, from: u64) -> u64 {
+    let i = from
+    if line.byte(i) == B_LPAREN { i += 1 }
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == B_RPAREN { return i + 1 }
+        if c == B_NL || c == B_SEMI { break }
+        if c == B_BACKSLASH { i += 2; continue }
+        if c == B_SQUOTE || c == B_DQUOTE { i = escaped_end(line, i + 1, c); continue }
+        if c == B_LPAREN { i = group_end(line, i + 1, B_LPAREN, B_RPAREN); continue }
+        if c == B_LBRACKET { i = std.num.max(i + 1, bracket_end(line, i)); continue }
+        i += 1
+    }
+    std.num.min(i, line.len())
+}
+
+fn is_extglob(c: u8) -> bool {
+    c == B_BANG || c == B_PLUS || c == B_AT || c == B_QUESTION || c == B_STAR
+}
+
+fn parameter_span(line: str, start: u64, end: u64, mut parts: Vec<Span>) {
+    if end > start + 1 && is_name(line.byte(start + 1)) {
+        parts.push(Span { start, end, kind: .Parameter })
+    }
+}
+
+fn resolve_parameters(line: str, mut spans: Vec<Span>, variables: Set<str>) {
+    if variables.len() == 0 { return }
+    for i in 0..spans.len() {
+        let s = spans[i]
+        if s.kind != .Parameter && s.kind != .Subst { continue }
+        let start = s.start + 1
+        let end = s.end
+        if s.kind == .Subst {
+            if !line[s.start..s.end].starts_with("$${") || end - start <= 2 { continue }
+            start += 1
+            end -= 1
+        }
+        if start >= end || is_digit(line.byte(start)) { continue }
+        let plain = for j in start..end {
+            if !is_name(line.byte(j)) { break false }
+        } else { true }
+        if plain && !variables.contains(line[start..end]) { spans[i].kind = .Unset }
+    }
+}
+
+fn closing_for(c: u8) -> u8 {
+    if c == B_LPAREN { return B_RPAREN }
+    if c == B_LBRACKET { return B_RBRACKET }
+    if c == B_LBRACE { return B_RBRACE }
+    0u8
+}
+
+// ZLE can highlight the mate under the cursor without another round trip.
+// Return both character offsets for each pair, with bounded output even for
+// a long paste. Quoted brackets, comments and backslash escapes are literal.
+fn bracket_layout(line: str, spans: [Span], palette: [str], mut specs: str) -> str {
+    if !line.contains("(") && !line.contains("[") && !line.contains("{") { return "" }
+    let protected = Vec.filled<bool>(line.len(), false)
+    for span in spans {
+        if span.kind == .Quoted || span.kind == .Comment ||
+           (span.kind == .Unknown && (line.byte(span.start) == B_DQUOTE || line.byte(span.start) == B_SQUOTE)) {
+            for i in span.start..span.end { protected[i] = true }
+        }
+    }
+    let offsets = char_map(line)
+    let stack: Vec<u64> = []
+    let pairs = ""
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < line.len() && n < 512 {
+        let c = line.byte(i)
+        if protected[i] { i += 1; continue }
+        if c == B_BACKSLASH { i += 2; continue }
+        if closing_for(c) != 0u8 { stack.push(i) }
+        else if !stack.is_empty() && closing_for(line.byte(stack[stack.len() - 1])) == c {
+            let open = stack.pop() ?? 0
+            let lo = offsets[open]
+            let hi = offsets[i]
+            if n > 0 { pairs.push(" ") }
+            pairs.push("$lo $hi $hi $lo")
+            n += 1
+            if !palette.is_empty() {
+                let attrs = palette[stack.len() % palette.len()]
+                if !attrs.is_empty() { specs.push("$lo ${lo + 1} $attrs\n$hi ${hi + 1} $attrs\n") }
+            }
+        }
+        i += 1
+    }
+    pairs
+}

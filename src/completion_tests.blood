@@ -1,0 +1,65 @@
+namespace bloodline
+
+test "path patterns match scalars, classes, alternatives and extglobs" {
+    assert path_glob("文?.[ch]", "文件.h")
+    assert path_glob("a{1,2,三}b", "a三b")
+    assert path_glob("file[[:digit:]].txt", "file8.txt")
+    assert !path_glob("[!a-z]", "a")
+    assert path_glob("+(ab|cd)?(e)", "abcdabe")
+    assert path_glob("*(a|b)c", "c")
+    assert path_glob("+(a|b)c", "bac")
+    assert !path_glob("+(a|b)c", "c")
+    assert path_glob("!(test|demo).zsh", "dev.zsh")
+    assert !path_glob("!(test|demo).zsh", "test.zsh")
+    assert path_glob("@(sub|src)@(.sh|.zsh)", "src.zsh")
+    assert !path_glob("*(a|)", "ab")
+    assert !path_glob("@(test", "test")
+}
+
+test "path completion walks fuzzy parents and honours folder-prefixes and dotglob" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/work/SourceCode")?
+            std.sys.write_text("/work/SourceCode/ExampleFile.md", "")?
+            std.sys.write_text("/work/.hidden", "")?
+            let paths = path_choices(parse_args(["--cwd", "/work", "--query", "sc/exfm"]))
+            assert paths.len() == 1 && paths[0].word == "SourceCode/ExampleFile.md"
+            assert path_choices(parse_args(["--cwd", "/work", "--query", "sc/exfm", "--fuzzy-mode", "folder-prefixes"])).is_empty()
+            assert path_choices(parse_args(["--cwd", "/work", "--query", "**/*.md"])).len() == 1
+            assert path_choices(parse_args(["--cwd", "/work", "--query", "*"])).len() == 1
+            assert path_choices(parse_args(["--cwd", "/work", "--query", "*", "--dotglob"])).len() == 2
+        }
+    }
+}
+
+test "help parsing learns aliases, descriptions, values and commands" {
+    let help = "Commands:\n  start    Begin work\n  stop     Finish\nSee more details here.\nOptions:\n  -o, --output <FILE>  Destination\n      --color=WHEN  Paint [possible values: auto, always, never]\n  --debug\n    Debug mode\n"
+    let rows = help_choices(help, "")
+    let choices = choices_in_scope(rows, "", "")
+    assert choices.len() == 6
+    assert choices[0].word == "start"
+    assert choices[2].word == "-o" && choices[3].description == "Destination"
+    assert choices[5].description == "Debug mode"
+    let values = choices_in_scope(rows, "", "--color")
+    assert values.len() == 3 && values[0].word == "auto" && values[2].word == "never"
+}
+
+test "Flycomp JSON supports nested commands and nullable fields" {
+    let help = r#"{"command":{"args":[{"long":"--log-level","short":null,"value_enum":["warn","debug"]}],"subcommands":[{"name":"start","description":"Start service","args":[{"long":"--port","description":"TCP port"}]}]}}"#
+    let rows = flycomp_json(help, "")
+    assert rows.len() == 5
+    let nested = choices_in_scope(rows, "start", "")
+    assert nested.len() == 2 && nested[1].word == "--port"
+    assert choices_in_scope(rows, "", "--log-level").len() == 2
+}
+
+test "choice descriptions allow styles and frames but never terminal commands" {
+    assert !safe_word("a\nb")
+    assert clean_description("\x1b[31mred\x1b[0m\tblue", true) == "\x1b[31mred\x1b[0m\tblue"
+    assert !clean_description("\x1b]52;c;button\x07", true).contains("\x1b")
+    assert choice_score("Ab", "aBc", "none", false).is_some()
+    assert choice_score("ac", "abc", "none", false).is_none()
+    assert choice_score("ac", "abc", "folder-prefixes", false).is_some()
+    assert choice_score("ac", "abc", "folder-prefixes", true).is_none()
+    assert age_text(120, 60) == "1m ago"
+}

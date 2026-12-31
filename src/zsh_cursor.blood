@@ -1,0 +1,146 @@
+namespace bloodline
+
+const ZSH_CURSOR: str = r##"
+    typeset -gi _bl_cursor_active=0 _bl_cursor_from=0 _bl_cursor_to=0 _bl_cursor_drawn=0 _bl_cursor_hidden=0
+    typeset -gi _bl_egg=0 _bl_matrix=0 _bl_rain_tick=0
+    typeset -gF 6 _bl_cursor_at=0
+    typeset -g _bl_rain=''
+    # Evaluate all families on [0,1] using the ease-in curve and its reflection.
+    _bl_ease() {
+      local name=$1 family=${1##*-}
+      local -F 9 x=$2 y=0 scale=1 offset=0 pi=3.141592654 b=0
+      if (( x <= 0 )); then REPLY=0; return
+      elif (( x >= 1 )); then REPLY=1; return; fi
+      case $name in
+        out-*) (( x=1-x, scale=-1, offset=1 )) ;;
+        in-out-*) if (( x < 0.5 )); then (( x*=2, scale=0.5 ))
+                  else (( x=(1-x)*2, scale=-0.5, offset=1 )); fi ;;
+      esac
+      case $family in
+        quad) (( y=x*x )) ;;
+        cubic) (( y=x*x*x )) ;;
+        quart) (( y=x*x*x*x )) ;;
+        quint) (( y=x*x*x*x*x )) ;;
+        sine) (( y=1-cos(x*pi/2) )) ;;
+        circ) (( y=1-sqrt(1-x*x) )) ;;
+        expo) (( y=(2.0 ** (10*x-10)) )) ;;
+        back) (( y=x*x*(2.70158*x-1.70158) )) ;;
+        elastic) (( y=-(2.0 ** (10*x-10))*sin((10*x-10.75)*2*pi/3) )) ;;
+        bounce)
+          (( b=1-x ))
+          if (( b < 1/2.75 )); then (( y=1-7.5625*b*b ))
+          elif (( b < 2/2.75 )); then (( b-=1.5/2.75, y=0.25-7.5625*b*b ))
+          elif (( b < 2.5/2.75 )); then (( b-=2.25/2.75, y=0.0625-7.5625*b*b ))
+          else (( b-=2.625/2.75, y=0.015625-7.5625*b*b )); fi ;;
+        *) y=$x ;;
+      esac
+      REPLY=$(( offset + scale*y ))
+    }
+    _bl_cursor_begin() {
+      _bl_cursor_to=$CURSOR _bl_cursor_from=$CURSOR _bl_cursor_drawn=$CURSOR _bl_cursor_at=$EPOCHREALTIME
+      if [[ $_bl_cfg[cursor-backend] == bloodline ]]; then
+        _bl_emit $'\e[?25l'
+        _bl_cursor_hidden=1
+      elif [[ $_bl_cfg[style] == \#[[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]] ]]; then
+        _bl_emit $'\e]12;'"$_bl_cfg[style]"$'\a'
+      fi
+      return 0
+    }
+    _bl_cursor_end() {
+      if (( _bl_cursor_hidden )); then _bl_emit $'\e[?25h'; _bl_cursor_hidden=0
+      elif [[ $_bl_cfg[style] == \#* ]]; then _bl_emit $'\e]112\a'; fi
+      _bl_matrix_clear
+      _bl_cursor_active=0
+    }
+    _bl_cursor_move() {
+      if (( CURSOR != _bl_cursor_to )); then
+        _bl_cursor_at=$EPOCHREALTIME _bl_cursor_from=$_bl_cursor_drawn _bl_cursor_to=$CURSOR
+      fi
+    }
+    _bl_cursor_paint() {
+      [[ $_bl_cfg[cursor-backend] == bloodline ]] || return 0
+      local REPLY style=${_bl_styles[cursor]:-standout}
+      local -F 8 elapsed=$(( EPOCHREALTIME - _bl_cursor_at )) progress phase
+      local -i at=$CURSOR intensity
+      _bl_cursor_active=0
+      if [[ $_bl_cfg[show-animations] == true ]]; then
+        if [[ $_bl_cfg[interpolate] != none ]] && (( _bl_cursor_from != _bl_cursor_to )); then
+          (( progress=elapsed*_bl_cfg[interpolate] ))
+          if (( progress < 1 )); then
+            _bl_cursor_active=1
+            _bl_ease "$_bl_cfg[interpolate-easing]" "$progress"
+            at=$(( int(_bl_cursor_from+(_bl_cursor_to-_bl_cursor_from)*REPLY+0.5) ))
+          fi
+        fi
+        if [[ $_bl_cfg[effect] != none ]]; then
+          _bl_cursor_active=1
+          (( phase=elapsed*_bl_cfg[effect-speed], phase-=floor(phase) ))
+          if [[ $_bl_cfg[effect] == blink ]]; then (( phase > 0.55 )) && return 0
+          else
+            _bl_ease "$_bl_cfg[effect-easing]" "$(( abs(phase*2-1) ))"
+            intensity=$(( int(4+19*REPLY) ))
+            (( intensity > 23 )) && intensity=23
+            (( intensity < 0 )) && intensity=0
+            if (( intensity < 22 )); then style="bg=$((232+intensity)),fg=black"; fi
+          fi
+        fi
+      fi
+      (( at < 0 )) && at=0
+      (( at > $#BUFFER )) && at=$#BUFFER
+      _bl_cursor_drawn=$at
+      if [[ $style == fg=* && $style != *bg=* ]]; then style="bg=${style#fg=},fg=black"; fi
+      (( ! _bl_focus )) && style=underline
+      if (( at == $#BUFFER )) && [[ -z $POSTDISPLAY ]]; then POSTDISPLAY=' '; fi
+      region_highlight+=("$at $(( at+1 )) $style")
+    }
+    _bl_decorate() {
+      _bl_egg=0
+      if [[ $BUFFER == python* && $_bl_cfg[enable-easter-eggs] == true && $_bl_cfg[show-animations] == true ]]; then
+        _bl_egg=1
+        local -i i c n=$(( int(EPOCHREALTIME * 5) ))
+        for i in {0..5}; do
+          c=$(( (i+n)%6 < 3 ? 33 : 220 ))
+          region_highlight+=("$i $((i+1)) bold,fg=$c")
+        done
+      fi
+      if (( REGION_ACTIVE )); then
+        local -i lo=$(( CURSOR < MARK ? CURSOR : MARK )) hi=$(( CURSOR > MARK ? CURSOR : MARK ))
+        region_highlight+=("$lo $hi ${_bl_styles[selected-text]:-standout}")
+      fi
+      _bl_cursor_paint
+      return 0
+    }
+
+    # Render the rain in ZLE's message area. This keeps scrollback and the
+    # current command intact even on terminals with no alternate screen.
+    _bl_matrix_clear() { _bl_rain=''; _bl_matrix=0 }
+    _bl_matrix_frame() {
+      local delay=$_bl_cfg[matrix-animation]
+      [[ $delay == on ]] || (( EPOCHREALTIME - _bl_last_activity >= delay )) || return 0
+      _bl_matrix=1
+      local -i row col d n h=$(( LINES-5 )) width=$(( COLUMNS-2 ))
+      (( h > 14 )) && h=14
+      (( width > 160 )) && width=160
+      (( h > 0 && width > 0 )) || return 0
+      local alphabet='0123456789ABCDEF:;*+/|=-' text='' color last
+      (( _bl_rain_tick++ ))
+      for (( row=1; row <= h; row++ )); do
+        last=''
+        for (( col=1; col <= width; col++ )); do
+          d=$(( (col*col*7 + col*17 + _bl_rain_tick/(1+col%3) - row + 2*h) % (h+10) ))
+          if (( d > 7 )); then text+=' '; continue; fi
+          if (( d == 0 )); then color=97
+          elif (( d < 4 )); then color=92
+          else color=32; fi
+          if [[ $last != $color ]]; then text+=$'\e['"${color}m"; last=$color; fi
+          n=$(( (col*19 + row*13 + _bl_rain_tick/5)%$#alphabet + 1 ))
+          text+=$alphabet[n]
+        done
+        text+=$'\e[0m'
+        (( row < h )) && text+=$'\n'
+      done
+      _bl_rain=$text
+      _bl_paint_message
+      zle -R
+    }
+"##

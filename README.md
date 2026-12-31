@@ -1,178 +1,217 @@
 # bloodline
 
-A modern line-editing layer for zsh, written in [Blood](https://github.com/anomalyco/blood).
+[中文说明](docs/zh-CN.md) · [Editor settings](docs/editor.md) · [Example .zshrc](examples/bloodline.zsh)
 
-One native binary and a zsh integration script provide syntax highlighting, inline
-completion, selection, fuzzy history search, an asynchronous prompt and a plugin manager that reads
-sheldon's `plugins.toml`.
+A line editor for zsh inspired by [Flyline](https://github.com/HalFrgrd/flyline).
+One native [Blood](https://github.com/anomalyco/blood) binary provides a ZLE
+integration, history picker, completion engine, asynchronous prompt and plugin
+manager for sheldon's `plugins.toml`. It uses zsh's parser and keymaps and has no
+agent or model dependency.
 
-It is inspired by [flyline](https://github.com/HalFrgrd/flyline), which does the same
-for Bash by replacing readline. Bloodline keeps zsh's line editor (ZLE) and its
-keymaps. One Blood worker serves highlighting and suggestions for each editing session.
+## Build and enable
 
-> **Status:** early (0.1.0). Everything described below works, but the rough edges are
-> still rough. See [Limitations](#limitations).
-
-## Features
-
-| Feature | What you get |
-| --- | --- |
-| Syntax highlighting | commands, builtins, aliases, reserved words, precommands, options, strings, expansions, globs, history expansion, redirections, comments and existing paths; a command word that is none of builtin, alias, function or PATH executable is marked as unknown; recomputed only when the buffer changes |
-| Suggestions | the newest matching history entry, then shell names or literal arguments seen with the same command |
-| Completion | Alt+/ opens zsh completion with case-insensitive and fuzzy matching, leaving normal Tab settings intact |
-| Editing | paired brackets and quotes, selection wrapping and path-aware cursor movement |
-| Fuzzy history | `^R` opens a full-screen picker over the shell history with fzf-style query syntax |
-| Prompt | directory (with `~` and shortening), git branch and status counts, exit status, command duration and a clock |
-| Plugin manager | sheldon-compatible `plugins.toml`: `github` / `gist` / `git` / `local` sources, `rev` / `tag` / `branch`, `dir`, `use`, `apply`, profiles and a lock file |
-
-## Requirements
-
-- zsh 5.3 or newer (developed against 5.9 on macOS)
-- the Blood toolchain 0.0.28 to build from source
-- `git`, for plugins that come from a repository
-
-## Build
+Use zsh 5.3 or newer and Blood 0.0.28. This checkout was tested with zsh 5.9 on
+macOS. Git plugins require `git`, remote file plugins require `curl`, and Atuin
+import uses `sqlite3`. [Flycomp](https://github.com/HalFrgrd/flycomp) is optional.
 
 ```sh
 blood build --release --opt z -o ./bin/bloodline
 ```
 
-Put the resulting binary on your `PATH`.
+Try the integration from this checkout in a clean interactive shell.
 
-## Install
+```zsh
+zsh -f
+eval "$(./bin/bloodline init zsh)"
+bloodline run-tutorial
+```
 
-Add to `~/.zshrc`:
+For regular use, put `bin/bloodline` on `PATH` and add the following to `~/.zshrc`.
+Load `compinit` first if you already use it.
 
 ```zsh
 eval "$(bloodline init zsh)"
-eval "$(bloodline plugin source)"   # optional: loads the plugins from plugins.toml
+# Optional, after bloodline plugin lock
+# eval "$(bloodline plugin source)"
 ```
 
-The first line enables editing widgets, the `^R` picker and the prompt. Each
-feature can be left out by setting `BLOODLINE_HIGHLIGHT`, `BLOODLINE_SUGGEST`,
-`BLOODLINE_HISTORY` or `BLOODLINE_PROMPT` to `0` before the `eval`. `BLOODLINE_BIN` names
-the binary if it is not called `bloodline`.
+**Mouse capture defaults to smart mode.** Scroll or click above the input to
+release capture. Typing or returning focus resumes it. Use `bloodline mouse
+--mode disabled` to leave selection to the terminal.
 
-Bloodline uses `region_highlight` and `POSTDISPLAY`. Disable overlapping highlighters
-and suggestion plugins. To keep Starship or another prompt, set
-`BLOODLINE_PROMPT=0` before initialization. The built-in prompt then leaves
-`PROMPT` and `RPROMPT` alone.
+Run `bloodline settings --all` to see the active configuration. Add your
+configuration commands after the `eval` to keep them across sessions. Set
+`BLOODLINE_TAB=0` **before** initialization to keep zsh's own Tab binding,
+or `BLOODLINE_PROMPT=0` to keep an existing prompt.
 
-### Keys
+## Everyday controls
 
-| Key | Action |
+| Input | Result |
 | --- | --- |
-| `→`, `^F` | accept the whole suggestion (plain forward-char without one) |
-| `ctrl-→`, `alt-→`, `alt-f` | accept the next word of the suggestion |
-| `Alt+/` | fuzzy completion with compinit, standard completion otherwise |
-| `Alt+←`, `Alt+→` | move by path component or slash when no suggestion is being accepted |
-| `Shift+←/→`, `Alt+Shift+←/→` | extend a selection by character or path component |
-| `(`, `[`, `{`, single or double quote | pair at a word boundary or wrap a selection. Type the closer to step over it. Backspace removes an empty pair |
-| `^R` | fuzzy history search: type to filter, `^N` / `^P` or the arrows to move, `Enter` to pick, `Esc` to cancel |
+| Right, End, Ctrl+F | Accept an inline suggestion at the end of a line |
+| Ctrl+Right, Alt+F | Accept a whitespace-delimited word |
+| Alt+Right, Alt+Left | Accept part of a suggestion or move across a path component |
+| Tab, Shift+Tab | Browse candidates forward and back. Shift+Tab on a closed menu requests synthesis |
+| Enter, Escape | Accept a selected preview for editing or discard it |
+| Ctrl+Enter, Alt+A | Insert all displayed candidates |
+| Alt+/ | Use the separate native fuzzy completion widget |
+| Ctrl+R, Alt+R | Search command history or drafts cancelled with Ctrl+C |
+| Up, Down | Recall prefix matches, move within a multiline buffer or navigate a menu |
+| Shift+arrows, Ctrl+Shift+arrows, Alt+Shift+arrows | Extend selection by character, word or path component |
+| Brackets and quotes | Insert a pair, wrap the selection or step over an automatically inserted closer |
+| Backspace | Delete the selection or an empty pair |
+| Left at column zero | Select a directory. Use Left/Right, Home/End, Enter or Escape |
+| Shift+Enter | Insert a newline |
+| Alt+T | Describe a command, parameter, option or file under the cursor |
+| Click, drag, double or triple click | Place the cursor, select a range, a word or a line |
+| Right click | Copy, cut, paste, select all, undo, redo or open the tutorial |
+| Escape with no overlay | Toggle mouse capture |
 
-## Configuration
+Terminal support determines which modified keys reach zsh. Use `bloodline key
+--debug` and `bloodline key list Right` to inspect the current bindings.
 
-| Variable | Meaning |
-| --- | --- |
-| `BLOODLINE_HL_<KIND>` | colour of one token kind, e.g. `BLOODLINE_HL_COMMAND=fg=green,bold`. Kinds: `COMMAND BUILTIN ALIAS RESERVED PRECOMMAND ASSIGN OPTION LONG_OPTION QUOTED SUBST GLOB HISTORY PATH REDIR COMMENT UNKNOWN`. Set `BLOODLINE_HL_UNKNOWN` to an empty value to stop marking unknown commands |
-| `BLOODLINE_COMPLETE` | set to `0` to disable token fallback and the Alt+/ widget |
-| `BLOODLINE_PAIRS`, `BLOODLINE_SELECTION`, `BLOODLINE_MOVEMENT` | set individually to `0` before initialization to disable pairing, selection bindings or path navigation |
-| `BLOODLINE_TRANSIENT` | set to `1` to replace the built-in prompt on submission with `BLOODLINE_FINAL_PROMPT` (default `❯ `) |
-| `BLOODLINE_PROMPT_SYMBOL` | prompt symbol (default `❯`) |
-| `BLOODLINE_PROMPT_DEPTH` | path components the prompt keeps (default `4`) |
-| `BLOODLINE_PROMPT_GIT` | set to `0` to leave git state out of the prompt |
-| `BLOODLINE_SUGGEST_TAIL` | how many in-memory history entries suggestions search (default `100`) |
-| `BLOODLINE_HISTORY_TAIL` | how many in-memory history entries the picker takes (default `2000`) |
-| `BLOODLINE_CONFIG_FILE`, `BLOODLINE_DATA_DIR`, `BLOODLINE_PROFILE` | plugin manager locations and profile |
+## Features
+
+- **Suggestions and completion.** Recent history takes precedence over learned
+  literal arguments and ghost text. Completions include registered shell
+  functions, nested commands, aliases, parameters, local hosts, usernames, paths
+  and Git references. The menu supports fuzzy path segments, glob and extglob
+  previews, `LS_COLORS`, file ages, Git timestamps and animated descriptions.
+- **Completion synthesis.** For commands without a registered completion, Tab
+  can offer to generate a JSON cache. Confirm only for programs you trust.
+  Generation can invoke the program's `--help`. To avoid running the program,
+  use `bloodline complete generate --stdin NAME < help.txt` or
+  `--engine builtin --strategy man-page`.
+- **History.** The fuzzy picker highlights matches, previews multiline
+  commands and shows optional metadata. The default backend reads zsh history.
+  A shared JSONL journal supports directory-aware suggestions, synchronization
+  across terminals and import from zsh, Bash, JSONL and Atuin.
+- **Prompts.** The default prompt shows the working directory, Git state,
+  exit status, command duration and a clock. Customize left, right, fill,
+  ruler, continuation and final prompts. Widgets include background commands,
+  animations, copy buttons, mouse and leader indicators and command duration.
+- **Editing and appearance.** Highlight commands, typos, assignments, paths,
+  quoted text, substitutions, parameters, options, redirections, comments,
+  matching brackets and compound shell constructs. Use light or dark themes,
+  native or animated cursors, and optional Matrix rain. Bind actions to
+  contexts, chain them into macros or hand the buffer to a third-party widget.
+- **Terminal integration.** Configure SGR mouse events, focus tracking, CSI-u
+  keys and OSC 133/633 shell markers. Clipboard copy uses OSC 52 and needs
+  terminal permission. Paste uses `pbpaste`, `wl-paste`, `xclip` or the cut buffer.
+
+See [the editor reference](docs/editor.md) for switches, shortcut syntax,
+prompt examples and shell integration details.
+
+## Commands
+
+```text
+bloodline init zsh                  print the integration script
+bloodline highlight [text]          print ZLE highlighting spans
+bloodline suggest [text]            print a history continuation
+bloodline complete <subcommand>     inspect or generate completions
+bloodline history                   search history in a terminal
+bloodline history import PATH       import commands into the JSONL journal
+bloodline history list --json       print recent journal entries
+bloodline prompt left|right|both    print a prompt or two NUL-delimited halves
+bloodline plugin <subcommand>       manage plugins
+bloodline time [--format FORMAT]    print epoch nanoseconds or local time
+bloodline changelog                 show changes in this build
+bloodline upgrade                   show the source upgrade steps
+bloodline version                   print the version
+bloodline help [COMMAND]            print general or command-specific help
+```
+
+The function installed by `init zsh` handles `editor`, `suggestions`, `key`,
+`create-prompt-widget`, `set-style`, `set-cursor`, `mouse`, `settings`, `perf`,
+`log` and `run-tutorial`. Other commands delegate to the binary.
 
 ## Plugin manager
 
-The configuration is a sheldon `plugins.toml`:
+The manager reads a [sheldon configuration](https://sheldon.cli.rs/Configuration.html).
 
 ```toml
 shell = "zsh"
-
-[plugins.zsh-autosuggestions]
-github = "zsh-users/zsh-autosuggestions"
 
 [plugins.zsh-completions]
 github = "zsh-users/zsh-completions"
 apply = ["fpath"]
 
 [plugins.my-theme]
-git = "https://example.com/theme.git"
+git = "https://example.org/theme.git"
 tag = "v1.2.0"
 use = ["*.zsh-theme"]
 profiles = ["work"]
 ```
 
 ```sh
-bloodline plugin init                 # create ~/.config/bloodline/plugins.toml
-bloodline plugin add NAME --github OWNER/REPO [--apply source --apply fpath]
+bloodline plugin init
+bloodline plugin add NAME --github OWNER/REPO --apply source
 bloodline plugin remove NAME
 bloodline plugin list
 bloodline plugin info NAME
-bloodline plugin lock                 # install what is missing, write the lock file
-bloodline plugin update [NAME...]     # fetch the latest
-bloodline plugin source               # print the zsh script
+bloodline plugin lock
+bloodline plugin update [NAME...]
+bloodline plugin source
 ```
 
-Plugins are cloned into `~/.local/share/bloodline/repos/<host>/<path>`; the lock file
-lives next to them. `add` and `remove` edit the config in place and keep its comments.
+Bloodline reads `~/.config/bloodline/plugins.toml` or, if absent,
+`~/.config/sheldon/plugins.toml`. Add and remove edit that same file and retain
+its comments. Unpinned repositories live under
+`~/.local/share/bloodline/repos/<host>/<path>`.
 
-If `~/.config/bloodline/plugins.toml` does not exist, bloodline reads
-`~/.config/sheldon/plugins.toml` instead, so an existing sheldon setup keeps working
-after `bloodline plugin lock`. `add` and `remove` then edit that file.
+Sources include `github`, `gist`, `git`, `local`, `inline` and `remote`. Options include
+`proto`, `rev` / `tag` / `branch`, `dir`, `use`, `apply`, `profiles`, hooks and global
+`match` and `apply` defaults. Built-in templates are `source`, `PATH`, `path`,
+`fpath` and `defer`. The last one requires [zsh-defer](https://github.com/romkatv/zsh-defer)
+to be loaded first.
 
-Supported: `github`, `gist`, `git` and `local` sources, `inline` plugins (shell code that
-is evaluated as it is), `proto`, `rev` / `tag` / `branch`, `dir`, `use`, `apply` (`source`,
-`PATH`, `path`, `fpath`, `defer`), `profiles`, the global `match` and `apply` defaults.
 
-`defer` sources each file with `zsh-defer -m -p -r`, so the
-[zsh-defer](https://github.com/romkatv/zsh-defer) plugin has to be loaded first.
+Pinned branches, tags and revisions use separate directories under `pinned/`.
+Run `bloodline plugin lock` after upgrading an older pinned checkout. Remote
+files are downloaded only by lock/update and kept under `remotes/`. Source
+checks each remote file against the SHA-256 recorded in the active profile's
+lock file. Review plugin URLs, hook code and templates before sourcing them.
 
-Not supported yet: `remote` sources, `hooks`, and custom templates. A plugin that uses
-one of them is reported and skipped, or its template is, and everything else still loads.
+```toml
+[plugins.example]
+remote = "https://example.org/example.zsh"
+apply = ["load"]
 
-## Commands
+[plugins.example.hooks]
+pre = "export EXAMPLE_LOADING=1"
+post = "unset EXAMPLE_LOADING"
 
+[templates]
+load = '''{{ hooks?.pre | nl }}{% for file in files %}source "{{ file }}"
+{% endfor %}{{ hooks?.post | nl }}'''
 ```
-bloodline init zsh              print the zsh integration script
-bloodline highlight [text]      print region_highlight entries for a command line
-bloodline suggest [text]        print the best history continuation for a prefix
-bloodline history               fuzzy history search; prints the selected command
-bloodline prompt left|right|both  print either prompt or a NUL-delimited pair
-bloodline plugin <subcommand>   manage zsh plugins
-bloodline version               print the version
-bloodline help                  print this list
-```
 
-Every command takes `--help`.
+Source and defer apply `pre` and `post` automatically. A custom template can
+override a built-in or use its own name. It can reference `name`, `dir`,
+`files`, `inline` and `hooks.KEY`. It supports file loops, `loop.index` and
+`loop.index0`, `if`/`else` on hooks, files and `loop.first`/`loop.last`, plus
+the `nl`, `quote`, `trim` and `lower` filters. Shell filenames are quoted in
+their template context. Invalid expressions stop script generation.
 
-## How it works
+Set `BLOODLINE_CONFIG_FILE`, `BLOODLINE_DATA_DIR` or `BLOODLINE_PROFILE` to
+override the plugin config, data directory or profile.
 
-- **Highlighting and suggestions** share one worker per ZLE line. At line start,
-  zsh sends recent commands once and the worker reads a snapshot of the history
-  file. Each changed buffer makes one round trip over pipes. The reply contains
-  both the suggestion and highlight spans. Cursor motion reuses the last reply.
-  The worker exits at line finish or EOF. A new line picks up changes to the
-  directory, environment and shell names. If another coprocess owns the pipes
-  or `zsh/stat` is unavailable, ZLE keeps editing without these two features.
-- **The picker** is a full-screen terminal UI. The widget hands it the shell's in-memory
-  history (so commands from the current session are searchable) in front of `$HISTFILE`.
-- **Completion** learns up to 512 plain words from recent commands. For example,
-  after `git diff --stat`, typing `git show --st` can suggest `at`. This fallback
-  skips quoted or compound expressions. The separate Alt+/ widget calls zsh's
-  completion system only on request. It never initializes compinit itself.
-- **The prompt** shows a short directory prompt immediately. A single background
-  `bloodline prompt both` process computes both sides and ZLE refreshes them when
-  ready. Closing the descriptor at line finish discards late responses. Git
-  gets 400 ms per attempt, with one retry excluding untracked files.
-- **The highlighter** is a lexer for the command line, not a full zsh parser. It knows
-  quotes, expansions, globs, history expansion, redirections, assignments, reserved
-  words, precommands, builtins and aliases (passed in from the shell). To tell a typo from
-  a command it also gets the shell's builtin and function names and looks the rest up
-  on `PATH`.
+## How the editor works
+
+One Blood worker per ZLE line handles highlighting and history suggestions.
+Recent entries are sent once, with only shell names sent for command and
+variable recognition. Cursor movement reuses cached spans and bracket offsets.
+The worker checks whether a shared journal changed before each new query.
+If another program owns the coprocess pipes or `zsh/stat` is missing, ZLE
+continues without that worker.
+
+Automatic suggestions start after 120 ms without a buffer change. Native
+completion runs in a subshell with its completion parameters in scope. Menu
+results, Git status and custom widgets use separate file descriptors. ZLE
+unregisters them when a query becomes obsolete or a line ends. Animation
+ticks pause while ZLE waits for the rest of a key sequence. The built-in
+prompt starts with a short path while Git runs, with a 400 ms budget per
+attempt and one retry excluding untracked files.
 
 ## Resource limits
 
@@ -195,14 +234,27 @@ Every command takes `--help`.
   It expects bracketed paste and highlighting to be enabled. The timer starts
   after ZLE signals readiness and stops at the last output byte for each key.
 
-## Limitations
 
-- The picker shows one line per entry and does not highlight matched characters.
-- Here-documents, `case` patterns and `for` loops are only approximated by the highlighter.
-- Two plugins that point at the same repository share one clone (keyed by host and
-  path), so pinning them to different revisions does not work.
-- flyline features that bloodline does not have yet: agent mode, completion synthesis,
-  tooltips, mouse support in the line editor, and prompt animations.
+- The menu shows up to 256 choices. One path search examines up to 256
+  directories and 32,768 entries. Synthetic caches are limited to 2 MiB each.
+  Remote plugins are limited to 8 MiB of UTF-8 text. Bulk history import takes
+  up to 64 MiB of source text or SQLite query output and an existing journal
+  of up to 64 MiB.
+
+## Compatibility notes
+
+- The highlighter is a lexer. It understands common here-documents, loop
+  headers, case patterns, globs and substitutions. Zsh decides whether to
+  run the line or prompt for a continuation.
+- ZLE owns terminal input. Animated previews use standard ZLE highlighting
+  when a token would wrap across terminal rows. Matrix rain occupies the
+  message area below the prompt to protect previous output.
+- Mouse positioning uses terminal cursor reports. In a terminal that omits
+  reports, the first click anchors the input row. `Alt+T` and keyboard folder
+  navigation work without mouse capture.
+- The template interpreter implements the source-generation constructs
+  listed above. Arbitrary external template functions are unsupported.
+- Bloodline deliberately omits Flyline's agent commands and model integration.
 
 ## Development
 
@@ -211,15 +263,20 @@ blood check
 blood test
 blood lint
 blood build --release --opt z -o ./bin/bloodline
-python3 tests/interactive.py
+python3 tests/commands.py
 python3 tests/widgets.py
+python3 tests/features.py
+python3 tests/interactive.py
+python3 tests/plugins.py
 ```
 
-The package is `main.blood` plus one module per feature in `src/`, each with a
-`*_tests.blood` sibling. `blood guide` and `blood guide std` document the language and
-its standard library.
+The PTY tests use isolated zsh sessions. The plugin suite uses a temporary
+Git repository and a loopback HTTP server. No test needs an external service.
+`main.blood` and the modules in `src/` build into the binary. The `zsh_*.blood`
+modules contain the script sections emitted by `init zsh`. Use `blood guide`,
+`blood guide std` and `blood guide list` to explore the language and libraries.
 
 ## Credits
 
-Inspired by [flyline](https://github.com/HalFrgrd/flyline) by HalFrgrd. Built on Blood's
-`tui`, `terminal`, `fuzzy` and `toml` packages.
+Inspired by [Flyline](https://github.com/HalFrgrd/flyline) by HalFrgrd.
+Built with Blood's `tui`, `terminal`, `fuzzy` and `toml` packages.

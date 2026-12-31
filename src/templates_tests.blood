@@ -1,0 +1,52 @@
+namespace bloodline
+
+test "remote source parsing and pin isolation" {
+    let c = parse_config(r#"[plugins.test]
+remote = "https://example.com/file.zsh?raw=1"
+[plugins.a]
+github = "owner/repo"
+tag = "v1"
+[plugins.b]
+github = "owner/repo"
+tag = "v2"
+[plugins.c]
+github = "owner/repo"
+"#)?
+    assert c.warnings.is_empty()
+    assert c.plugins[0].source == .Remote { url: "https://example.com/file.zsh?raw=1" }
+    assert remote_name("https://example.org/dir/file.zsh#id") == "file.zsh"
+    assert remote_name("https://example.org/dir/..") == "plugin.zsh"
+    assert plugin_location(c.plugins[0]).starts_with("remotes/")
+    assert plugin_location(c.plugins[1]) != plugin_location(c.plugins[2])
+    assert plugin_location(c.plugins[3]) == "repos/github.com/owner/repo"
+    assert !remote_url("file:///tmp/x")
+    assert !remote_url("https:///no-host")
+}
+
+test "hooks surround source and custom file templates are rendered once" {
+    let c = parse_config(r#"[templates]
+load = """{{ hooks?.pre | nl }}{% for unit in files %}source "{{ unit }}"
+{% endfor %}{{ hooks?.post | nl }}"""
+[plugins.test]
+local = "/tmp"
+[plugins.test.hooks]
+pre = "prepare"
+post = "finish"
+"#)?
+    assert c.templates.len() == 1 && c.plugins[0].hooks.len() == 2
+    let p = c.plugins[0].clone()
+    let basic = configured_script(p, "/tmp", ["a.zsh"], c) ?? Script {}
+    assert basic.lines == ["prepare", "source '/tmp/a.zsh'", "finish"]
+    p.apply = ["load"]
+    let custom = configured_script(p, "/a $$d", ["file with spaces", "{{ name }}.zsh"], c) ?? Script {}
+    assert custom.lines == ["prepare", "source \"/a \\$$d/file with spaces\"", "source \"/a \\$$d/{{ name }}.zsh\"", "finish"]
+}
+
+test "custom templates branch, quote and reject malformed programs" {
+    let ctx = TemplateContext { name: "demo", dir: "/tmp", files: ["a'b", "c"], hooks: [], inline: "" }
+    let code = "{% if files %}{% for file in files %}{{ file }}{% if not loop.last %} {% endif %}{% endfor %}{% else %}empty{% endif %}"
+    assert custom_template(ctx, code) == .Some("'a'\\''b' 'c'")
+    assert custom_template(ctx, "{% for f in files %}unfinished").is_none()
+    assert custom_template(ctx, "{{ hooks?.pre | nl }}").is_some()
+    assert custom_template(ctx, "{{ unsupported | eval }}").is_none()
+}

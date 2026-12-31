@@ -1,0 +1,118 @@
+namespace bloodline
+
+// Shell commands which must change live ZLE state are implemented by the
+// function installed by init. Keep their help accessible from the binary too.
+const SESSION_HELP: str = r#"Session commands (after eval "$(bloodline init zsh)"):
+  editor                configure pairs, selection and inline history
+  suggestions           configure automatic, fuzzy and generated completions
+  create-prompt-widget  register a prompt component
+  mouse                 configure mouse capture and pointer shape
+  set-style             choose a theme or set individual colours
+  set-cursor            choose native or animated cursor rendering
+  key                   bind, list or remap keys
+  settings [--all]      show changes or all session settings
+  perf start|stop|dump  measure editor latency
+  log                   set-level, stream, dump or copy diagnostics
+  run-tutorial [false]  start or stop the interactive walkthrough
+
+Global session options:
+  --load-zsh-history [FILE]     --show-animations [true|false]
+  --matrix-animation [on|off|SECONDS]    --set-frame-rate 1..120
+  --set-idle-frame-rate FPS      --set-delayed-startup-ms MS
+  --send-shell-integration-codes none|only-prompt-pos|full
+  --enable-extended-key-codes [true|false]  --enable-easter-eggs [true|false]
+  --set-newline-marker TEXT      --set-resize-logic STRATEGY
+"#
+
+fn session_help(cmd: str) -> str {
+    match cmd {
+        "editor" => r#"usage: bloodline editor [options]
+  --auto-close-chars [BOOL]    --select-with-mouse [BOOL]
+  --show-inline-history [BOOL] --show-inline-history-metadata [BOOL]
+  --inline-history-prefer cwd|global
+  --inline-history-prefer-window N
+"#,
+        "suggestions" => r#"usage: bloodline suggestions [options]
+       bloodline suggestions set-fuzzy-mode all|folder-prefixes|none
+       bloodline suggestions flycomp [--enabled BOOL] [--engine auto|builtin|flycomp]
+          [--strategy man-page|run-help|man-page-or-run-help|man-page-then-run-help]
+          [--output-dir DIR] [--timeout-ms MS] [--recurse-limit N]
+          [--blacklist COMMAND ...] [--sandbox BOOL|--no-sandbox]
+  --auto-suggest [BOOL]    --auto-suggest-inline [BOOL]
+  --inline-preview [BOOL]  --git-ref-mtime [BOOL]
+  --sort-order mtime|alphabetical   --num-suggestion-rows 1..100
+Use Shift+Tab to request generation. Only confirm trusted executables.
+"#,
+        "key" => r#"usage: bloodline key bind KEY 'CONTEXT[+CONTEXT...]=ACTION[+ACTION...]'
+       bloodline key list [KEY]
+       bloodline key remap FROM TO
+       bloodline key --debug [BOOL] --clear-defaults [BOOL]
+Later matching bindings take precedence. Negate a context with !.
+  bloodline key bind Ctrl+x always=setLeaderKey
+  bloodline key bind g 'leaderKeyActive=clearBuffer+insertString(git status)+unsetLeaderKey'
+  bloodline key remap Ctrl+p Up
+Tab completes names. runZshCommand(...) invokes trusted configuration in
+the current shell with READLINE_LINE, READLINE_MARK and READLINE_POINT.
+"#,
+        "create-prompt-widget" => r#"usage: bloodline create-prompt-widget KIND [options] [text ...]
+  animation --name NAME [--fps FPS] [--ping-pong] FRAME ...
+  custom --name NAME --command COMMAND [--block [MS]] [--placeholder prev|N]
+  mouse-mode [--name NAME] ENABLED DISABLED
+  leader-mode [--name NAME] ACTIVE INACTIVE
+  copy-buffer [--name NAME] LABEL
+  last-command-duration [--name NAME]
+Use NAME in BLOODLINE_PS1, BLOODLINE_RPS1, PS1_FILL, PROMPT_RULER,
+BLOODLINE_PS2, or final prompts. Custom commands are trusted zsh code.
+"#,
+        "set-style" => r#"usage: bloodline set-style [--default-theme light|dark] [NAME=STYLE ...]
+  bloodline set-style inline-suggestion="dim italic" matching-char="bold blue"
+Styles include named colours, bright_red, color(196), #ff5500, rgb(255,85,0),
+on COLOR, bold, dim, italic, underline, reverse, blink and strike.
+Native text attributes depend on ZLE and the terminal. Use Tab to list names.
+"#,
+        "set-cursor" => r#"usage: bloodline set-cursor [options]
+  --backend terminal|bloodline    --style STYLE
+  --interpolate SPEED|none        --interpolate-easing EASING
+  --effect none|fade|blink        --effect-speed SPEED   --effect-easing EASING
+Easing is linear or in-, out-, in-out- followed by quad, cubic, quart, quint,
+sine, circ, expo, back, elastic or bounce. Tab previews the curves.
+"#,
+        "mouse" => r#"usage: bloodline mouse --mode smart|simple|disabled [--change-shape BOOL] [--debug BOOL]
+Smart mode releases capture on scroll or a click above the input. Press a key
+or return focus to resume. Escape toggles capture when no overlay is open.
+"#,
+        "log" => "usage: bloodline log set-level error|warn|info|debug|trace\n       bloodline log stream FILE|stderr|terminal|off\n       bloodline log dump|copy [--last N|5s|2m|1h]\n",
+        "perf" => "usage: bloodline perf start|stop|dump\nMeasure redraw and completion times for this session in milliseconds.\n",
+        "settings" => "usage: bloodline settings [--all]\nShow non-default settings or the entire active session configuration.\n",
+        "run-tutorial" => "usage: bloodline run-tutorial [true|false]\nStart an interactive editor walkthrough. Escape exits.\n",
+        "version" => "usage: bloodline version [--copy]\n",
+        "init" => "usage: bloodline init zsh\nPrint the integration script. Add eval \"$$(bloodline init zsh)\" to .zshrc.\n",
+        _ => "",
+    }
+}
+
+fn session_command(cmd: str, rest: Vec<str>) -> u8 needs { std.sys.Host } {
+    let help = session_help(cmd)
+    if rest.contains("--help") || rest.contains("-h") { print(help); return 0 }
+    if cmd == "settings" || (cmd == "key" && !rest.is_empty() && rest[0] == "list") {
+        let code = "emulate -L zsh\nsetopt extendedglob\n"
+        code.push(ZSH_SETTINGS)
+        if cmd == "key" {
+            code.push(ZSH_KEYS)
+            code.push(ZSH_ACTIONS)
+            code.push("\n_bloodline_on() { [[ $${(P)1} != 0 ]] }\n_bl_setup_keys\n_bl_key_command \"$$@\"")
+        } else { code.push("\n_bl_settings \"$$@\"") }
+        let child = std.sys.command("zsh")
+        std.sys.arg(mut child, "-fc")
+        std.sys.arg(mut child, code)
+        std.sys.arg(mut child, "bloodline")
+        for word in rest { std.sys.arg(mut child, word) }
+        let output = try { std.sys.Process.run(child)? } catch {
+            std.sys.IoError { .. } | std.sys.Nonzero { .. } => return die("could not query zsh defaults")
+        }
+        print(std.text.from_utf8_lossy(output.stdout))
+        return 0
+    }
+    print(help)
+    die("$cmd changes the live shell. First run eval \"$$(bloodline init zsh)\" in interactive zsh")
+}

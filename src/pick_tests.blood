@@ -83,3 +83,52 @@ test "keys reach the application and carriage return is enter" {
     assert events.len() == 4
     assert events[3] == terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS, key: 13u32 }
 }
+
+test "picker key overrides have priority and cannot run without opt-in" {
+    let s = sample()
+    s.bindings = ["Ctrl+j=fuzzyHistorySelectNext", "Ctrl+j=fuzzyHistoryScrollPageDown", "Enter=fuzzyHistoryAcceptAndRun"]
+    assert on_event(mut s, key(106u32, terminal.MOD_CTRL), b"") == .Redraw
+    assert s.selected == 2
+    assert on_event(mut s, key(terminal.KEY_ENTER, 0), b"") == .Quit
+    assert !s.run
+    assert s.chosen == .Some("git commit -m \"fix\"")
+}
+
+test "picker skips other sessions and honours shift tab" {
+    let s = sample()
+    s.local_entries.insert(s.entries[2].clone())
+    on_event(mut s, key(terminal.KEY_DOWN, terminal.MOD_ALT), b"")
+    assert s.selected == 2
+    on_event(mut s, key(terminal.KEY_TAB, terminal.MOD_SHIFT), b"")
+    assert s.selected == 1
+}
+
+test "picker renders the last page after scrolling" {
+    let s = sample()
+    for i in 0..30 { s.entries.push("item $i") }
+    rerank(mut s)
+    let app = tui.TestApp.new<Msg>(60, 8)
+    app.draw { mut v => draw(mut s, mut v) }
+    on_event(mut s, key(terminal.KEY_END, 0), b"")
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("item 29")
+}
+
+test "picker wheel and hover select real visible rows" {
+    let s = sample()
+    let wheel = terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, row: 3, col: 1, button: 0, mods: 0 }
+    assert on_event(mut s, wheel, b"") == .Redraw
+    assert s.selected == 1
+    let hover = terminal.Event.Mouse { kind: terminal.MOUSE_MOVE, row: 2, col: 1, button: 0, mods: 0 }
+    assert on_event(mut s, hover, b"") == .Redraw
+    assert s.selected == 0
+}
+
+test "multiline picker selection has a readable preview" {
+    let s = sample()
+    s.entries[0] = "echo first\necho second\necho third"
+    let app = tui.TestApp.new<Msg>(32, 12)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("│ echo second")
+    assert app.contains("│ echo third")
+}

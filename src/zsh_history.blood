@@ -1,0 +1,151 @@
+namespace bloodline
+
+const ZSH_HISTORY: str = r##"
+    typeset -g _bl_session='' _bl_event='' _bl_event_file='' _bl_abort_seen=''
+    typeset -ga _bl_cancelled _bl_history_matches
+    typeset -gi _bl_history_pos=0 _bl_saved_point=0 _bl_last_rc=0 _bl_last_ms=0
+    typeset -g _bl_saved_buffer='' _bl_last_history='' _bl_last_pipe=''
+    _bl_session_init() {
+      [[ -n $_bl_session ]] || _bl_session=$(command "$_bloodline_bin" history session)
+    }
+    _bl_history_args() {
+      reply=(--backend "$_bl_cfg[backend]")
+      if [[ $_bl_cfg[backend] == jsonl ]]; then
+        reply+=(--jsonl-path "$_bl_cfg[jsonl-path]" --session "$_bl_session")
+      fi
+      [[ -n $_bl_cfg[load-zsh-history] ]] && reply+=(--extra-histfile "$_bl_cfg[load-zsh-history]")
+      return 0
+    }
+    _bl_preexec() {
+      emulate -L zsh
+      _bloodline_cmd_start=$EPOCHREALTIME
+      _bl_event=''
+      _bl_abort_seen=${ZLE_LINE_ABORTED-}
+      if [[ $_bl_cfg[backend] == jsonl && -n $1 && $1 != ' '* ]] && _bloodline_on BLOODLINE_HISTORY; then
+        _bl_session_init
+        _bl_event_file=$_bl_cfg[jsonl-path]
+        _bl_event=$(print -rn -- "$1" | command "$_bloodline_bin" history start --jsonl-path "$_bl_event_file" \
+          --session "$_bl_session" --cwd "$PWD" --host "$HOST") || _bl_log warn 'history start failed'
+      fi
+      _bl_shell_start
+      return 0
+    }
+    _bl_record_abort() {
+      [[ -n $1 && $1 != "$_bl_cancelled[1]" ]] || return 0
+      _bl_cancelled=("$1" "${_bl_cancelled[@]}")
+      if (( $#_bl_cancelled > 100 )); then _bl_cancelled[101,-1]=(); fi
+      _bl_abort_seen=$1
+    }
+    _bl_precmd() {
+      # Capture both special parameters before even running emulate or another hook.
+      local rc=$? pipeline="${(j: :)pipestatus}"
+      _bl_prompt_subst=$options[promptsubst] _bl_dotglob=$options[globdots] _bl_caseglob=$options[caseglob]
+      emulate -L zsh
+      _bl_last_rc=$rc
+      _bl_last_pipe=$pipeline
+      _bl_last_ms=0
+      if [[ -n $_bloodline_cmd_start ]]; then
+        (( _bl_last_ms = int((EPOCHREALTIME - _bloodline_cmd_start) * 1000) ))
+        (( _bl_last_ms < 0 )) && _bl_last_ms=0
+        if [[ -n $_bl_event ]]; then
+          command "$_bloodline_bin" history end --jsonl-path "$_bl_event_file" --id "$_bl_event" \
+            --status "$rc" --pipestatus "$pipeline" || _bl_log warn 'history end failed'
+          _bl_event=''
+        fi
+        _bl_shell_end
+      elif [[ -n $ZLE_LINE_ABORTED && $ZLE_LINE_ABORTED != "$_bl_abort_seen" ]]; then
+        _bl_record_abort "$ZLE_LINE_ABORTED"
+      fi
+      _bloodline_cmd_start=''
+      _bloodline_refresh
+      if [[ $_bl_cfg[send-shell-integration-codes] != none ]]; then
+        _bl_shell_cwd
+        _bl_emit $'\e]133;A\a\e]633;A\a'
+      fi
+      _bl_prompt_begin
+      return 0
+    }
+
+    _bl_prefix_history() {
+      local -i delta=$1
+      if (( ! _bl_history_pos )) || [[ $BUFFER != "$_bl_last_history" ]]; then
+        (( delta > 0 )) || { zle .down-line-or-history; return; }
+        _bl_saved_buffer=$BUFFER
+        _bl_saved_point=$CURSOR
+        _bl_history_pos=0
+        local -a reply recent
+        local -aU matches
+        local item
+        local -i i
+        _bl_history_args
+        if [[ $_bl_cfg[backend] == jsonl || -n $_bl_cfg[load-zsh-history] || HISTCMD -le 1 ]]; then
+          recent=("${(@0)$(command "$_bloodline_bin" history list "${reply[@]}" --limit "$_bloodline_history_tail" --histfile "$HISTFILE" --null)}")
+        fi
+        for (( i = HISTCMD - 1; i > 0 && i >= HISTCMD - _bloodline_history_tail; i-- )); do
+          [[ -n $history[$i] ]] && matches+=("$history[$i]")
+        done
+        if [[ $_bl_cfg[backend] == jsonl ]]; then matches=("${recent[@]}" "${matches[@]}"); else matches+=("${recent[@]}"); fi
+        _bl_history_matches=()
+        for item in "${matches[@]}"; do
+          if [[ -n $item && $item == "$LBUFFER"* && $item != "$BUFFER" ]]; then _bl_history_matches+=("$item"); fi
+        done
+      fi
+      local -i pos=$(( _bl_history_pos + delta ))
+      (( pos >= 0 && pos <= $#_bl_history_matches )) || return 0
+      _bl_history_pos=$pos
+      if (( pos )); then
+        BUFFER=$_bl_history_matches[$pos]
+        CURSOR=$#BUFFER
+      else
+        BUFFER=$_bl_saved_buffer
+        CURSOR=$_bl_saved_point
+      fi
+      REGION_ACTIVE=0
+      _bl_last_history=$BUFFER
+      _bl_dismiss=$BUFFER
+    }
+
+    _bl_history_picker() {
+      emulate -L zsh
+      local tmp result mode=$1
+      local -i rc=1
+      local -a args reply
+      if [[ $mode == cancelled && $#_bl_cancelled == 0 ]]; then zle -M 'No cancelled commands in this session'; return 0; fi
+      tmp=$(mktemp -d "${TMPDIR:-/tmp}/bloodline.XXXXXXXX") || return 1
+      _bl_suspend
+      {
+        if [[ $mode == cancelled ]]; then
+          print -rN -- "${_bl_cancelled[@]}" > "$tmp/entries"
+          args=(--no-file)
+        else
+          _bloodline_recent $_bloodline_history_tail > "$tmp/entries"
+          _bl_history_args
+          args=("${reply[@]}" --histfile "$HISTFILE")
+          [[ $_bl_cfg[show-inline-history-metadata] == false ]] && args+=(--no-metadata)
+        fi
+        [[ $_bl_cfg[default-theme] == light ]] && args+=(--light)
+        [[ $_bl_cfg[mode] == disabled || $_bl_mouse_paused != 0 ]] && args+=(--no-mouse)
+        [[ $_bl_cfg[enable-extended-key-codes] == false ]] && args+=(--no-kitty)
+        _bl_picker_bindings "$mode"
+        args+=("${reply[@]}")
+        command "$_bloodline_bin" history "${args[@]}" --entries "$tmp/entries" --query "$BUFFER" \
+          --allow-run --out-fd 3 <> /dev/tty 1>&0 3> "$tmp/picked"
+        rc=$?
+        if (( !rc )); then
+          # Keep trailing newlines and separate the action from the literal text.
+          IFS= read -r -d '' result < "$tmp/picked" || :
+        fi
+      } always {
+        command rm -f -- "$tmp/entries" "$tmp/picked"
+        command rmdir -- "$tmp"
+        _bl_resume
+      }
+      if (( !rc )) && [[ $result == (edit|run)$'\n'* ]]; then
+        BUFFER=${result#*$'\n'}
+        CURSOR=$#BUFFER
+        REGION_ACTIVE=0
+        [[ $result == run$'\n'* ]] && zle .accept-line
+      fi
+      return 0
+    }
+"##

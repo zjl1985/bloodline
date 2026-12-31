@@ -1,0 +1,106 @@
+namespace bloodline
+
+const ZSH_STYLE: str = r##"
+    # Convert rich palette strings to both ZLE attributes and SGR for the menu.
+    _bl_parse_style() {
+      emulate -L zsh
+      setopt extendedglob
+      local -a attrs codes fields
+      local -A colors=(black 0 red 1 green 2 yellow 3 blue 4 magenta 5 cyan 6 white 7 gray 8 grey 8)
+      local token color channel=fg
+      local -i basic prefix=38
+      for token in ${=1}; do
+        case $token in
+          none|default) attrs+=(none); codes+=(0) ;;
+          bold) attrs+=(bold); codes+=(1) ;;
+          dim) attrs+=(fg=8); codes+=(2) ;;
+          italic) attrs+=(italic); codes+=(3) ;;
+          underline) attrs+=(underline); codes+=(4) ;;
+          blink) codes+=(5) ;;
+          reverse|standout) attrs+=(standout); codes+=(7) ;;
+          strike) codes+=(9) ;;
+          on) channel=bg; prefix=48 ;;
+          *)
+            if [[ $token == \#[[:xdigit:]](#c6) ]]; then
+              color=$token
+              codes+=("$prefix;2;$(( 16#$token[2,3] ));$(( 16#$token[4,5] ));$(( 16#$token[6,7] ))")
+            elif [[ $token == rgb\(<0-255>,<0-255>,<0-255>\) ]]; then
+              fields=("${(@s:,:)token[5,-2]}")
+              printf -v color '#%02x%02x%02x' "${fields[@]}"
+              codes+=("$prefix;2;${(j:;:)fields}")
+            else
+              if [[ $token == color\(<0-255>\) ]]; then
+                color=$token[7,-2]
+              elif [[ $token == <0-255> ]]; then
+                color=$token
+              else
+                basic=0
+                if [[ $token == bright_* ]]; then token=${token#bright_}; basic=8; fi
+                [[ -n $colors[$token] ]] || return 1
+                color=$(( basic + colors[$token] ))
+              fi
+              codes+=("$prefix;5;$color")
+            fi
+            attrs+=("$channel=$color")
+            channel=fg; prefix=38 ;;
+        esac
+      done
+      REPLY=${(j:,:)attrs}
+      reply=($'\e['"${(j:;:)codes}m")
+    }
+
+    typeset -ga _bl_style_names=(recognised-command unrecognised-command single-quoted-text double-quoted-text
+      secondary-text inline-suggestion tutorial-hint matching-char opening-and-closing-pair normal-text
+      comment env-var unrecognised-env-var key-sequence-style selected-text bash-reserved right-click-menu
+      scrollbar rainbow-brackets-1 rainbow-brackets-2 rainbow-brackets-3 rainbow-brackets-4
+      builtin alias precommand assign option long-option path redir glob history tooltip)
+    _bl_set_style() {
+      emulate -L zsh
+      local -a updates reply
+      local name style REPLY key theme=$_bl_cfg[default-theme]
+      local -A attrs escapes
+      if [[ $1 == --default-theme ]]; then
+        theme=$2
+        shift 2
+        case $theme in
+          light) updates=('recognised-command=bold green' 'unrecognised-command=bold red' 'single-quoted-text=magenta'
+            'double-quoted-text=magenta' 'inline-suggestion=color(244)' 'matching-char=bold blue'
+            'selected-text=reverse' 'env-var=blue' 'secondary-text=black' 'bash-reserved=bold blue') ;;
+          dark) updates=('recognised-command=green' 'unrecognised-command=red' 'single-quoted-text=yellow'
+            'double-quoted-text=magenta' 'inline-suggestion=dim italic' 'matching-char=bold cyan'
+            'selected-text=reverse' 'env-var=cyan' 'secondary-text=dim' 'bash-reserved=bold yellow') ;;
+          *) _bl_error 'theme must be light or dark'; return 2 ;;
+        esac
+      fi
+      updates+=("$@")
+      for key in "${updates[@]}"; do
+        name=${key%%=*}
+        style=${key#*=}
+        if [[ $key != *=* ]] || (( ! ${_bl_style_names[(Ie)$name]} )) || ! _bl_parse_style "$style"; then
+          _bl_error "invalid style $key"; return 2
+        fi
+        attrs[$name]=${REPLY:-none}
+        escapes[$name]=$reply[1]
+      done
+      _bl_cfg[default-theme]=$theme
+      for name in ${(k)attrs}; do
+        _bl_styles[$name]=$attrs[$name]
+        _bl_sgr[$name]=$escapes[$name]
+        case $name in
+          recognised-command)
+            typeset -gx BLOODLINE_HL_COMMAND=$attrs[$name] BLOODLINE_HL_BUILTIN=$attrs[$name] BLOODLINE_HL_ALIAS=$attrs[$name] ;;
+          unrecognised-command) typeset -gx BLOODLINE_HL_UNKNOWN=$attrs[$name] ;;
+          bash-reserved) typeset -gx BLOODLINE_HL_RESERVED=$attrs[$name] ;;
+          env-var) typeset -gx BLOODLINE_HL_SUBST=$attrs[$name] ;;
+          unrecognised-env-var) typeset -gx BLOODLINE_HL_UNSET=$attrs[$name] ;;
+          rainbow-brackets-*) typeset -gx "BLOODLINE_HL_BRACKET_${name##*-}=$attrs[$name]" ;;
+          single-quoted-text) typeset -gx BLOODLINE_HL_SINGLE=$attrs[$name] ;;
+          double-quoted-text) typeset -gx BLOODLINE_HL_DOUBLE=$attrs[$name] ;;
+          selected-text) zle_highlight=("${(@)zle_highlight:#region:*}" "region:$attrs[$name]") ;;
+          builtin|alias|precommand|assign|option|long-option|path|redir|glob|history|comment)
+            typeset -gx "BLOODLINE_HL_${(U)name//-/_}=$attrs[$name]" ;;
+        esac
+      done
+      return 0
+    }
+"##
