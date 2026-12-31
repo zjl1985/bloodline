@@ -1,6 +1,6 @@
 # bloodline
 
-[中文说明](docs/zh-CN.md) · [Editor settings](docs/editor.md) · [Example .zshrc](examples/bloodline.zsh)
+[Editor settings](docs/editor.md) · [Example .zshrc](examples/bloodline.zsh)
 
 A line editor for zsh inspired by [Flyline](https://github.com/HalFrgrd/flyline).
 One native [Blood](https://github.com/anomalyco/blood) binary provides a ZLE
