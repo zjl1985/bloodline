@@ -78,7 +78,7 @@ if [[ -o interactive && -z ${_bloodline_loaded-} ]]; then
     zmodload -F zsh/stat b:zstat 2>/dev/null
     zmodload -F zsh/system b:sysread 2>/dev/null
     typeset -g _bloodline_pipe=''
-    typeset -gi _bloodline_editing=0
+    typeset -gi _bloodline_editing=0 _bl_retry=0
     _bloodline_start() {
       emulate -L zsh
       unsetopt monitor multibyte
@@ -254,8 +254,16 @@ if [[ -o interactive && -z ${_bloodline_loaded-} ]]; then
         _bloodline_suggestion=''
         _bl_spans=() _bl_mates=()
         _bl_history_info=''
+        if (( _bl_retry == 1 )) && [[ -n $BUFFER ]]; then
+          _bl_retry=2
+          _bloodline_start
+        fi
         if (( _bloodline_editing )) && [[ -n $BUFFER && $BUFFER != *$'\0'* ]]; then
-          _bloodline_query 2>/dev/null || _bloodline_finish
+          if ! _bloodline_query 2>/dev/null; then
+            _bloodline_finish
+            # Retry once per line, on the next edit, never loop on a bad buffer.
+            if (( ! _bl_retry )); then _bl_retry=1; fi
+          fi
         fi
       fi
 

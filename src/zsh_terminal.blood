@@ -92,6 +92,18 @@ const ZSH_TERMINAL: str = r##"
     _bl_cells() {
       local -i limit=$1 px=${2:-0} py=${3:-0} x=$(( _bl_prompt_cols % COLUMNS + 1 )) y=1 i w
       local c REPLY
+      # Plain single-cell buffers need no per-character scan on mouse motion.
+      if [[ $BUFFER != *[^[:ascii:]]* && $BUFFER != *[[:cntrl:]]* ]]; then
+        i=$limit
+        if (( py > 0 )); then
+          i=$(( (py-1)*COLUMNS + px-x ))
+          (( i < 0 )) && i=0
+          (( i > limit )) && i=$limit
+        fi
+        (( x+=i-1 ))
+        reply=("$(( x%COLUMNS + 1 ))" "$(( x/COLUMNS + 1 ))" "$i")
+        return 0
+      fi
       for (( i=1; i <= limit; i++ )); do
         c=$BUFFER[i]
         if [[ $c == $'\n' ]]; then

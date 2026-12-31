@@ -1,6 +1,8 @@
 """Interactive regression cases. Uses a private HOME, history and controlling tty."""
 import json
 import os
+import re
+import unicodedata
 from pathlib import Path
 import subprocess
 import sys
@@ -65,12 +67,53 @@ with Session(binary, before="short_prompt='> '; PROMPT='${short_prompt}'",
     s.read()
     s.send("\x1b[<35;16;10M")
     frame = s.read(.12)
+    assert b"\x1b[J" not in frame and "╭".encode() not in frame, frame
     assert frame.count(b"\x1b[?2026h") == frame.count(b"\x1b[?2026l") == 1, frame
     s.send("".join(f"\x1b[<35;{x};10M" for x in range(17, 24)))
     assert not s.read(.12), "same-row motion repainted the menu"
     check(s.probe(), index=2)
     check(s.probe("\x1b[<35;16;9M"), index=1)
     check(s.probe("\x1b[<0;16;10M"), buffer="cat " + d["choices"].splitlines()[1] + " ", menu="")
+
+# An unexpected EOF should cost one redraw, not the rest of the line.
+with Session(binary, after=manual + r"""
+end_worker() { print -rNp -- ''; }
+zle -N end_worker
+bindkey '^Y' end_worker
+""") as s:
+    check(s.probe("e"), editing=1)
+    s.probe("\x19", .1)
+    check(s.probe("c"), editing=0, buffer="ec")
+    recovered = s.probe("ho")
+    check(recovered, editing=1, buffer="echo")
+    assert "0 4 " in recovered["spans"]
+
+# The same prefix can have different preferences across programs and directories.
+with Session(binary, files={"alpha": "", "alpine": "", "sub/alpha": "", "sub/alpine": ""},
+             after=manual + "\nbloodline suggestions --sort-order adaptive") as s:
+    wait_for(s, "cat al\t", index=1)
+    check(s.probe("\t\r"), buffer="cat alpine ")
+    wait_for(s, "\x15cat al\t", index=1, choices="alpine\nalpha")
+    wait_for(s, "\x15echo al\t", index=1, choices="alpha\nalpine")
+    s.send("\x03")
+    s.until(READY)
+    run_line(s, "cd sub")
+    wait_for(s, "cat al\t", index=1, choices="alpine\nalpha")
+    check(s.probe("\t\r"), buffer="cat alpha ")
+    wait_for(s, "\x15cat al\t", index=1, choices="alpha\nalpine")
+    s.send("\x03")
+    s.until(READY)
+    run_line(s, "cd ..")
+    wait_for(s, "cat al\t", index=1, choices="alpine\nalpha")
+
+with Session(binary, width=28, height=14, after="bloodline --set-delayed-startup-ms 0",
+             files={f"entry-{i:02}-日本語-document.txt": "" for i in range(18)}) as s:
+    d = wait_for(s, "\x1b[13;8Rcat ent", menu="menu")
+    lines = re.sub(r"\x1b\[[0-9;:]*m", "", d["message"]).splitlines()
+    assert len(lines) == 6 and "…" in lines[1], lines
+    widths = [sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in line) for line in lines]
+    assert len(set(widths)) == 1 and widths[0] < 28, (widths, lines)
+
 
 with Session(binary, files=files, env={"LS_COLORS": "*.txt=01;35:di=34"}) as s:
     d = wait_for(s, "cat al", menu="menu", index=0)
@@ -264,6 +307,16 @@ with tempfile.TemporaryDirectory() as directory:
         run_line(s, 'pwd > "$ZDOTDIR/current"')
         assert (root / "current").read_text().strip() == str(cwd.parent)
         assert not list(root.rglob("BAD"))
+
+with Session(binary, files={"alpha": "", "alpine": ""}) as s:
+    for theme, accent in [("catppuccin", "137;220;235"), ("tokyo-night", "125;207;255"),
+                          ("nord", "136;192;208"), ("gruvbox", "142;192;124")]:
+        run_line(s, "bloodline set-style --default-theme " + theme)
+        d = wait_for(s, "cat al", menu="menu")
+        assert f"38;2;{accent}m" in d["message"], d["message"]
+        s.send("\x03")
+        s.until(READY)
+
 
 with Session(binary, after=manual + r"""
 bloodline mouse --mode disabled

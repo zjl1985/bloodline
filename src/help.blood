@@ -40,7 +40,7 @@ fn session_help(cmd: str) -> str {
           [--blacklist COMMAND ...] [--sandbox BOOL|--no-sandbox]
   --auto-suggest [BOOL]    --auto-suggest-inline [BOOL]
   --inline-preview [BOOL]  --git-ref-mtime [BOOL]
-  --sort-order mtime|alphabetical   --num-suggestion-rows 1..100
+  --sort-order adaptive|mtime|alphabetical   --num-suggestion-rows 1..100
 Use Shift+Tab to request generation. Only confirm trusted executables.
 "#,
         "key" => r#"usage: bloodline key bind KEY 'CONTEXT[+CONTEXT...]=ACTION[+ACTION...]'
@@ -64,7 +64,8 @@ the current shell with READLINE_LINE, READLINE_MARK and READLINE_POINT.
 Use NAME in BLOODLINE_PS1, BLOODLINE_RPS1, PS1_FILL, PROMPT_RULER,
 BLOODLINE_PS2, or final prompts. Custom commands are trusted zsh code.
 "#,
-        "set-style" => r#"usage: bloodline set-style [--default-theme light|dark] [NAME=STYLE ...]
+        "set-style" => r#"usage: bloodline set-style [--default-theme THEME] [NAME=STYLE ...]
+Themes: light, dark, catppuccin, tokyo-night, nord, gruvbox
   bloodline set-style inline-suggestion="dim italic" matching-char="bold blue"
 Styles include named colours, bright_red, color(196), #ff5500, rgb(255,85,0),
 on COLOR, bold, dim, italic, underline, reverse, blink and strike.

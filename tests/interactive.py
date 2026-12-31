@@ -73,6 +73,7 @@ eval "$("$BLOODLINE_BIN" init zsh)"
 function bloodline { "$BLOODLINE_BIN" "$@" }
 source "$BLOODLINE_BENCH_RC"
 """)
+    launched = time.perf_counter()
     pid, fd = pty.fork()
     if not pid:
         if options.zshrc:
@@ -87,6 +88,8 @@ source "$BLOODLINE_BENCH_RC"
             prompt = bytearray()
             while b"\x1b[?2004h" not in prompt:
                 prompt.extend(receive(fd)[1])
+            if not times:
+                print(f"first ZLE prompt observed after {(time.perf_counter() - launched) * 1000:.1f} ms")
             if options.zshrc:
                 time.sleep(.1)
                 while select.select([fd], [], [], 0.01)[0]:
@@ -110,3 +113,24 @@ source "$BLOODLINE_BENCH_RC"
     finally:
         os.close(fd)
         os.waitpid(pid, 0)
+
+# Exercise the real automatic popup independently of the user's aliases,
+# prompt, and terminal dimensions. Check bytes, not host-specific timings.
+if not options.zshrc:
+    from terminal_session import Session
+
+    files = {f"doc-{i:03}.txt": "" for i in range(210)}
+    with Session(binary, files=files, after="bloodline --set-delayed-startup-ms 0") as shell:
+        state = shell.probe("\x1b[7;8Rcat do", .4)
+        assert state["menu"] == "menu" and state["index"] == "0", state["menu"]
+        shell.read()
+        frames, ms = [], []
+        for i in range(32):
+            start = time.perf_counter()
+            shell.send(f"\x1b[<35;15;{i%10+9}M")
+            frame = shell.until(b"\x1b[?2026l")
+            ms.append((time.perf_counter() - start) * 1000)
+            frames.append(len(frame))
+            assert b"\x1b[J" not in frame and "╭".encode() not in frame, frame
+        print(f"{len(frames)} hover frames, median {statistics.median(frames):.0f} bytes, "
+              f"median {statistics.median(ms):.2f} ms, p95 {sorted(ms)[int(len(ms)*.95)]:.2f} ms")

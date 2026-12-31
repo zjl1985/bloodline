@@ -47,6 +47,16 @@ bloodline editor --show-inline-history true --show-inline-history-metadata true
 - `all` enables fuzzy matches everywhere. `folder-prefixes` restricts folders
   to prefixes. `none` uses case-insensitive prefixes. `alphabetical` and `mtime`
   break ties between equal match scores.
+- The default `--sort-order adaptive` remembers up to 64 individual menu
+  picks in this shell. For the same command context it favors prefix matches
+  you use often, recent picks and picks made in the current directory.
+  Exact matches stay first. Bulk inserts and variable names are excluded.
+  Set `--sort-order mtime` or `--sort-order alphabetical` to bypass learning.
+- The automatic popup sizes its columns to the results, aligns descriptions
+  on the right and reduces its height near the bottom of the terminal.
+  It stays below the input to keep previous command output intact.
+  Hover updates only the changed rows when the geometry is stable.
+  Wrapped input and animated descriptions use a full redraw.
 - For command names, prefix matches take priority. Fuzzy search runs only
   when there are no prefix matches. An exact match with no alternatives
   hides the automatic popup. A typed prefix such as `ls` can still match
@@ -239,6 +249,15 @@ bloodline set-cursor --backend bloodline --style '#33ccff' --effect fade \
 bloodline mouse --mode smart --change-shape true
 bloodline --show-animations true --set-frame-rate 24 --set-idle-frame-rate 0.2
 bloodline --matrix-animation 60
+```
+
+For terminal-native colours use `dark` or `light`. Four optional true-colour
+presets coordinate the prompt input, selection, popup borders and matches.
+Choose one after initialization. A preset leaves external prompts alone.
+
+```zsh
+bloodline set-style --default-theme catppuccin
+# Other options: tokyo-night, nord, gruvbox
 ```
 
 Use Tab to see palette names. Named colours, `bright_red` and its siblings,

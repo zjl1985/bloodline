@@ -13,7 +13,7 @@ const ZSH_SETTINGS: str = r##"
       inline-history-prefer cwd inline-history-prefer-window 1000 select-with-mouse true
       backend zsh jsonl-path "${XDG_DATA_HOME:-$HOME/.local/share}/bloodline/history.jsonl" load-zsh-history ''
       auto-suggest true auto-suggest-inline true inline-preview true git-ref-mtime true
-      sort-order mtime num-suggestion-rows 12 fuzzy-mode all use-flycomp true
+      sort-order adaptive num-suggestion-rows 12 fuzzy-mode all use-flycomp true
       flycomp-output "${XDG_CACHE_HOME:-$HOME/.cache}/bloodline/completions"
       flycomp-blacklist 'sudo doas exec command env xargs rm mv cp dd' strategy man-page-or-run-help
       timeout-ms 3000 recurse-limit 3 engine auto sandbox auto set-resize-logic default
@@ -29,7 +29,7 @@ const ZSH_SETTINGS: str = r##"
       inline-history-prefer 'global cwd' inline-history-prefer-window count
       backend 'zsh jsonl flyline bloodline bash' jsonl-path text load-zsh-history optional
       auto-suggest bool auto-suggest-inline bool inline-preview bool git-ref-mtime bool
-      sort-order 'mtime alphabetical' num-suggestion-rows rows fuzzy-mode 'all none folder-prefixes'
+      sort-order 'adaptive mtime alphabetical' num-suggestion-rows rows fuzzy-mode 'all none folder-prefixes'
       use-flycomp bool flycomp-output text flycomp-blacklist text
       strategy 'man-page run-help man-page-or-run-help man-page-then-run-help'
       timeout-ms count recurse-limit count engine 'auto builtin flycomp' sandbox bool
@@ -38,7 +38,7 @@ const ZSH_SETTINGS: str = r##"
       set-frame-rate fps set-idle-frame-rate speed show-animations bool matrix-animation matrix
       send-shell-integration-codes 'none only-prompt-pos full' enable-extended-key-codes bool
       enable-easter-eggs bool set-delayed-startup-ms count set-newline-marker text
-      default-theme 'light dark' cursor-backend 'terminal bloodline flyline'
+      default-theme 'light dark catppuccin tokyo-night nord gruvbox' cursor-backend 'terminal bloodline flyline'
       style text interpolate interpolate interpolate-easing easing effect 'none blink fade'
       effect-speed speed effect-easing easing
     )

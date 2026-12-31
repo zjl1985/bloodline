@@ -165,7 +165,9 @@ const ZSH_MENU: str = r##"
     zstyle ':completion:bloodline-gather:*' matcher-list 'm:{a-zA-Z}={A-Za-z}' 'm:{a-zA-Z}={A-Za-z} r:|?=** l:|?=**'
 
     _bl_choice_args() {
-      reply=(--records --query "$_bl_query" --fuzzy-mode "$_bl_cfg[fuzzy-mode]" --sort-order "$_bl_cfg[sort-order]" --limit 256)
+      local order=$_bl_cfg[sort-order]
+      [[ $order == adaptive ]] && order=mtime
+      reply=(--records --query "$_bl_query" --fuzzy-mode "$_bl_cfg[fuzzy-mode]" --sort-order "$order" --limit 256)
     }
     _bl_produce() {
       emulate -L zsh
@@ -306,6 +308,7 @@ const ZSH_MENU: str = r##"
         text="${(j: :)parts}"
         if [[ -n $_bl_quote && $ending[1] == "$_bl_quote" ]]; then ending=$ending[2,-1]; fi
       else
+        _bl_remember_choice "$value"
         _bl_insert_word "$value"
         text=$REPLY
         if [[ -n $_bl_quote && $ending[1] == "$_bl_quote" && $value != */ ]]; then
@@ -325,7 +328,51 @@ const ZSH_MENU: str = r##"
       [[ $_bl_tutorial == 3 ]] && _bl_tutorial=4
       return 0
     }
+    # Keep only successful, explicit picks. Nothing here is persisted or
+    # inserted unless it is also present in the live completion results.
+    typeset -ga _bl_picks _bl_pick_dirs _bl_pick_contexts
+    _bl_remember_choice() {
+      [[ $_bl_cfg[sort-order] == adaptive && -z $_bl_param && $1 != *=* && $#1 -le 256 ]] || return 0
+      _bloodline_on BLOODLINE_HISTORY || return 0
+      _bl_picks=("$1" "${(@)_bl_picks[1,63]}")
+      _bl_pick_dirs=("$PWD" "${(@)_bl_pick_dirs[1,63]}")
+      _bl_pick_contexts=("$_bl_command_name:${(j: :)_bl_scope}" "${(@)_bl_pick_contexts[1,63]}")
+    }
+    # The caller's seen map holds the live candidate indices (1..256).
+    # Pack each weight with its index for a stable numeric sort. At most
+    # 64 * (64 + 128) points can accrue, so exact matches always win.
+    _bl_prefer_picks() {
+      (( $#_bl_picks && $#_bl_values > 1 )) || return 0
+      [[ $_bl_cfg[sort-order] == adaptive && -z $_bl_param ]] || return 0
+      local ctx="$_bl_command_name:${(j: :)_bl_scope}" word
+      local -i i index score
+      local -A weights
+      local -a order words kinds descriptions
+      for (( i=1; i<=$#_bl_picks; i++ )); do
+        [[ $_bl_pick_contexts[i] == "$ctx" ]] || continue
+        word=$_bl_picks[i]
+        [[ $word == "$_bl_query"* && $word != "$_bl_query" ]] || continue
+        index=${seen[$word]:-0}
+        (( index )) || continue
+        score=$(( 65-i ))
+        [[ $_bl_pick_dirs[i] == "$PWD" ]] && (( score+=128 ))
+        (( weights[$index]+=score ))
+      done
+      (( $#weights )) || return 0
+      for (( i=1; i<=$#_bl_values; i++ )); do
+        score=${weights[$i]:-0}
+        [[ $_bl_values[i] == "$_bl_query" ]] && score=20000
+        order+=("$(( (20000-score)*1000+i ))")
+      done
+      for index in ${(on)order}; do
+        i=$(( index%1000 ))
+        words+=("$_bl_values[i]"); kinds+=("$_bl_kinds[i]"); descriptions+=("$_bl_desc[i]")
+      done
+      _bl_values=("${words[@]}") _bl_kinds=("${kinds[@]}") _bl_desc=("${descriptions[@]}")
+    }
+    typeset -gi _bl_wanted=0
     _bl_menu_populate() {
+      _bl_wanted=0
       local -a rows
       local -A seen
       local row word kind description REPLY
@@ -337,7 +384,7 @@ const ZSH_MENU: str = r##"
         row=${row#*$'\t'}
         word=${row%%$'\t'*}
         [[ -n $word && -z $seen[$word] ]] || continue
-        seen[$word]=1
+        seen[$word]=$(( $#_bl_values+1 ))
         description=''
         if [[ $row == *$'\t'* ]]; then description=${row#*$'\t'}; fi
         [[ $description == *$'\t'* ]] && _bl_animated=1
@@ -346,6 +393,7 @@ const ZSH_MENU: str = r##"
         _bl_desc+=("$description")
         (( $#_bl_values >= 256 )) && break
       done
+      _bl_prefer_picks
       _bl_auto_tail=''
       if (( ! _bl_menu_trigger && $#_bl_values == 1 )) && [[ $_bl_values[1] == "$_bl_query" ]]; then
         _bl_menu_close
@@ -497,7 +545,8 @@ const ZSH_MENU: str = r##"
       setopt extendedglob
       local REPLY text='' reset=$'\e[0m' dim=$'\e[2m' color name desc line pair mark='' frame='' fit=''
       local -a frames labels
-      local -i i j k end rows width cell cells maxlen=0 first size
+      local accent=${_bl_sgr[matching-char]:-$'\e[1;36m'}
+      local -i i j k end rows width cell cells maxlen=0 size
       case $_bl_menu_mode in
         ask)
           labels=('Yes' 'No' 'Never')
@@ -514,7 +563,7 @@ const ZSH_MENU: str = r##"
       rows=$_bl_cfg[num-suggestion-rows]
       (( rows > LINES - 4 )) && rows=$(( LINES - 4 ))
       (( rows < 1 )) && rows=1
-      width=$(( COLUMNS - 2 ))
+      width=$(( COLUMNS - 3 ))
       (( width > 8 )) || return 0
       _bl_cols=1
       _bl_box_left=0 _bl_box_border=0
@@ -525,13 +574,32 @@ const ZSH_MENU: str = r##"
         _bl_box_left=$(( reply[1]-1 ))
         _bl_box_border=1
         (( rows > LINES-6 )) && rows=$(( LINES-6 ))
-        local -i wanted=16
-        for name in "${_bl_values[@]}"; do
-          _bl_width "$name"
-          (( REPLY+4 > wanted )) && wanted=$(( REPLY+4 ))
-        done
-        if [[ -n ${(j::)_bl_desc} ]] && (( wanted < 56 )); then wanted=56; fi
-        (( width > wanted )) && width=$wanted
+        # Limit scrolling at the bottom without overwriting existing output.
+        if (( _bl_origin_row > 0 )); then
+          local -i room=$(( LINES-_bl_origin_row-reply[2]-1 ))
+          (( room < 4 )) && room=4
+          (( rows > room )) && rows=$room
+        fi
+        # Measure once per result set. Bound the description column so
+        # one verbose help entry cannot turn a popup into a full-width list.
+        if (( !_bl_wanted )); then
+          _bl_wanted=16
+          for (( j=1; j<=$#_bl_values; j++ )); do
+            name=$_bl_values[j]
+            size=$#name
+            if [[ $name == *[^[:ascii:]]* ]]; then _bl_width "$name"; size=$REPLY; fi
+            desc=${_bl_desc[j]%%$'\t'*}
+            if [[ -n $desc ]]; then
+              fit=${desc//$'\e'\[[0-9\;:]#m/}
+              _bl_width "$fit"
+              (( REPLY > 40 )) && REPLY=40
+              (( size+=REPLY+3 ))
+            fi
+            (( size+4 > _bl_wanted )) && _bl_wanted=$(( size+4 ))
+          done
+          (( _bl_wanted > 76 )) && _bl_wanted=76
+        fi
+        (( width > _bl_wanted )) && width=$_bl_wanted
         (( _bl_box_left + width + 2 >= COLUMNS )) && _bl_box_left=$(( COLUMNS-width-3 ))
         (( _bl_box_left < 0 )) && _bl_box_left=0
       elif (( $#_bl_values > rows )); then
@@ -574,13 +642,17 @@ const ZSH_MENU: str = r##"
           option) color=36 ;;
         esac
         mark='  '
-        if (( i == _bl_selected )); then mark=$'\e[1;7m› '; fi
+        if (( i == _bl_selected )); then mark="${accent}› $reset"$'\e[1;7m'; fi
         [[ -n $color ]] && mark+=$'\e['"$color"m
         _bl_width "$name"
         size=$REPLY
         if (( size > cell - 4 )); then
           name="${(mr:cell-5:)name}…"
           size=$(( cell-4 ))
+        fi
+        if (( _bl_box_border && i != _bl_selected )) && [[ -n $_bl_query && $name == "$_bl_query"* ]]; then
+          local suffix=${name#"$_bl_query"}
+          name="$accent$_bl_query$reset${mark[3,-1]}$suffix"
         fi
         line="$mark$name$reset"
         if [[ -n $desc ]] && (( cell > size + 6 )); then
@@ -590,20 +662,26 @@ const ZSH_MENU: str = r##"
             desc="${(mr:cell-size-6:)fit}…"
             (( size = cell - 3 ))
           else (( size += REPLY + 2 )); fi
-          line+="  ${_bl_sgr[secondary-text]:-$dim}$desc$reset"
+          if (( _bl_box_border )); then
+            line+="${(l:cell-size-1:: :):-}${_bl_sgr[secondary-text]:-$dim}$desc$reset"
+            size=$(( cell-3 ))
+          else
+            line+="  ${_bl_sgr[secondary-text]:-$dim}$desc$reset"
+          fi
         fi
         text+="$line${(l:cell-size-2:: :):-}"
       done
       if (( _bl_box_border )); then
         local indent=${(l:_bl_box_left:: :):-} rule=${(l:cell::─:):-}
-        local edge="$dim│$reset" footer=$rule
+        local border=${_bl_sgr[scrollbar]:-$dim}
+        local edge="$border│$reset" footer=$rule
         if (( $#_bl_values > cells )); then
           footer=" $_bl_top–$end / $#_bl_values "
           footer="${footer[1,cell]}$rule"
           footer=$footer[1,cell]
         fi
         local separator="$edge"$'\n'"$indent$edge"
-        text="${indent}${dim}╭${rule}╮$reset"$'\n'"$indent$edge${text//$'\n'/$separator}$edge"$'\n'"${indent}${dim}╰${footer}╯$reset"
+        text="${indent}${border}╭${rule}╮$reset"$'\n'"$indent$edge${text//$'\n'/$separator}$edge"$'\n'"${indent}${border}╰${footer}╯$reset"
       elif (( $#_bl_values > cells )); then
         text+=$'\n'"${_bl_sgr[scrollbar]:-$dim}$_bl_top–$end / $#_bl_values$reset"
       fi

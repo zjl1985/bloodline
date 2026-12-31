@@ -145,6 +145,31 @@ const ZSH_RUNTIME: str = r##"
       _bl_message="${_bl_sgr[tutorial-hint]-}$_bl_tutorial/$#_bl_lessons  $_bl_lessons[_bl_tutorial]"
       _bl_message+=$'\n''‹ Previous    Next ›    Alt+P / Alt+N    Esc to exit'
     }
+    # ZLE reserved these rows on the first draw. When only selection
+    # changes, patch the changed rows relative to the live input cursor.
+    # A wrapped input, resize or popup geometry change needs a full draw.
+    typeset -g _bl_frame_key=''
+    _bl_patch_menu() {
+      local -a old fresh
+      local -i i previous=0
+      local patch='' REPLY
+      [[ -n $1 && $1 == "$_bl_frame_key" && $BUFFER != *[[:cntrl:]]* ]] || return 1
+      _bl_width "$BUFFER$POSTDISPLAY"
+      (( REPLY + _bl_prompt_cols < COLUMNS )) || return 1
+      old=("${(@f)_bl_last_message}")
+      fresh=("${(@f)_bl_message}")
+      (( $#old == $#fresh )) || return 1
+      for (( i=1; i<=$#fresh; i++ )); do
+        [[ $old[i] == "$fresh[i]" ]] && continue
+        patch+=$'\r\e['"$(( i-previous ))B$fresh[i]"$'\e[0m'
+        previous=$i
+      done
+      if [[ -n $patch ]]; then
+        zle -R
+        _bl_emit $'\e7'"$patch"$'\e8'
+      fi
+      return 0
+    }
     # Reserve rows with ZLE so it erases them on the next keystroke. ZLE
     # quotes ESC in -M text, so write the styled rows to the terminal while
     # the message area is open, then return to its first cell.
@@ -190,9 +215,15 @@ const ZSH_RUNTIME: str = r##"
         _bl_message+="${_bl_sgr[tooltip]-}$_bl_tooltip"
       fi
       (( _bl_popup )) && _bl_message="${_bl_sgr[right-click-menu]-} Copy   Cut   Paste   Select all   Undo   Redo   Tutorial "
-      if [[ -n $_bl_message ]]; then _bl_message_rows "$_bl_message"
+      local geometry=''
+      if [[ $_bl_menu_mode == menu && -z $_bl_tooltip && -z $_bl_debug_text && $TERM != (dumb|unknown|'') ]] &&
+         (( _bl_box_border && !_bl_popup && !_bl_animated && !_bl_fill_active && _bl_cell_width+_bl_box_left+2 < COLUMNS )); then
+        geometry="$COLUMNS:$LINES:$_bl_box_left:$_bl_cell_width:$_bl_menu_rows:$_bl_top"
+      fi
+      if [[ -n $_bl_message ]]; then
+        if [[ $1 != hover ]] || ! _bl_patch_menu "$geometry"; then _bl_message_rows "$_bl_message"; fi
       elif [[ -n $_bl_last_message ]]; then zle -M ''; fi
-      _bl_last_message=$_bl_message
+      _bl_frame_key=$geometry _bl_last_message=$_bl_message
       return 0
     }
 
@@ -245,7 +276,7 @@ const ZSH_RUNTIME: str = r##"
         fi
         # Keep the clear, preview and restored cursor in one terminal frame.
         if (( motion )); then _bl_emit $'\e[?2026h'; fi
-        _bl_paint_message
+        if (( motion && !changed )); then _bl_paint_message hover; else _bl_paint_message; fi
         if (( _bl_fill_active && changed )); then
           _bl_prompt_render
           if _bloodline_on BLOODLINE_PROMPT; then zle reset-prompt; fi
@@ -278,9 +309,9 @@ const ZSH_RUNTIME: str = r##"
     _bloodline_line_init() {
       emulate -L zsh
       _bl_normal_mode=0
-      _bl_active=1 _bloodline_fresh=1 _bl_has_info=0 _bl_history_pos=0 _bl_last_pos=-1
+      _bl_active=1 _bl_retry=0 _bloodline_fresh=1 _bl_has_info=0 _bl_history_pos=0 _bl_last_pos=-1
       _bl_history_info='' _bloodline_suggestion=''
-      _bl_last_line='' _bl_last_message='' _bl_dismiss='' _bl_debug_text='' _bl_tooltip=''
+      _bl_frame_key='' _bl_last_line='' _bl_last_message='' _bl_dismiss='' _bl_debug_text='' _bl_tooltip=''
       _bl_auto_due=0 _bl_refilter=0 _bl_leader_until=0 _bl_last_activity=$EPOCHREALTIME _bl_next_idle=$EPOCHREALTIME
       _bl_popup=0 _bl_dir_index=0 _bl_cursor_active=0 _bl_egg=0 _bl_matrix=0
       _bloodline_pairs=() _bl_spans=()

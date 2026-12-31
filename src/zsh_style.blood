@@ -56,7 +56,7 @@ const ZSH_STYLE: str = r##"
       builtin alias precommand assign option long-option path redir glob history tooltip)
     _bl_set_style() {
       emulate -L zsh
-      local -a updates reply
+      local -a updates reply palette
       local name style REPLY key theme=$_bl_cfg[default-theme]
       local -A attrs escapes
       if [[ $1 == --default-theme ]]; then
@@ -69,8 +69,22 @@ const ZSH_STYLE: str = r##"
           dark) updates=('recognised-command=green' 'unrecognised-command=red' 'single-quoted-text=yellow'
             'double-quoted-text=magenta' 'inline-suggestion=dim italic' 'matching-char=bold cyan'
             'selected-text=reverse' 'env-var=cyan' 'secondary-text=dim' 'bash-reserved=bold yellow') ;;
-          *) _bl_error 'theme must be light or dark'; return 2 ;;
+          # Command, error, quote, accent, keyword, muted, metadata, selection.
+          catppuccin) palette=(a6e3a1 f38ba8 f9e2af 89dceb cba6f7 7f849c bac2de 45475a) ;;
+          tokyo-night) palette=(9ece6a f7768e e0af68 7dcfff bb9af7 737aa2 a9b1d6 33467c) ;;
+          nord) palette=(a3be8c bf616a ebcb8b 88c0d0 b48ead 788aa3 d8dee9 434c5e) ;;
+          gruvbox) palette=(b8bb26 fb4934 fabd2f 8ec07c d3869b 928374 d5c4a1 504945) ;;
+          *) _bl_error "expected one of $_bl_types[default-theme]"; return 2 ;;
         esac
+      fi
+      if (( $#palette )); then
+        updates=("recognised-command=#$palette[1]" "unrecognised-command=bold #$palette[2]"
+          "single-quoted-text=#$palette[3]" "double-quoted-text=#$palette[3]"
+          "matching-char=bold #$palette[4]" "env-var=#$palette[4]" "bash-reserved=bold #$palette[5]"
+          "scrollbar=#$palette[6]" "inline-suggestion=#$palette[6] italic" "secondary-text=#$palette[7]"
+          "selected-text=#$palette[7] on #$palette[8]")
+      elif (( $#updates )); then
+        updates+=('scrollbar=dim')
       fi
       updates+=("$@")
       for key in "${updates[@]}"; do

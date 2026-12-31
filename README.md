@@ -92,7 +92,7 @@ Terminal support determines which modified keys reach zsh. Use `bloodline key
   animations, copy buttons, mouse and leader indicators and command duration.
 - **Editing and appearance.** Highlight commands, typos, assignments, paths,
   quoted text, substitutions, parameters, options, redirections, comments,
-  matching brackets and compound shell constructs. Use light or dark themes,
+  matching brackets and compound shell constructs. Choose from six colour themes,
   native or animated cursors, and optional Matrix rain. Bind actions to
   contexts, chain them into macros or hand the buffer to a third-party widget.
 - **Terminal integration.** Configure SGR mouse events, focus tracking, CSI-u
@@ -227,7 +227,10 @@ attempt and one retry excluding untracked files.
   complete binary against 2 MiB and the worker against 16 MiB peak RSS with
   a 128 MiB sparse history file, then measures PTY latency across three lines.
   These are regression budgets for the tested workload, not OS memory limits.
-  RSS excludes zsh, the picker, plugins and external commands.
+  RSS excludes zsh, the picker, plugins and external commands. The benchmark
+  also reports first prompt time and measures hover updates over 210 files.
+- If the editing worker stops responding, Bloodline retries on the next
+  nonempty edit, at most once per line. A new prompt resets this allowance.
 - To time a trusted local configuration, use
   `python3 tests/interactive.py --zshrc ~/.zshrc ./bin/bloodline`. This mode
   sources the specified file inside a PTY and cancels each test line with Ctrl+C.
