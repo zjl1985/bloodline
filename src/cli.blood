@@ -1,0 +1,786 @@
+namespace bloodline
+
+// Command-line front end: argument parsing and the subcommands.
+
+pub const VERSION: str = "0.1.0"
+
+/// One command-line option: its name without the leading dashes and its value ("" when
+/// the option takes none).
+@derive(Eq, Show)
+pub struct Opt {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct Args {
+    pub opts: Vec<Opt>,
+    pub rest: Vec<str>,
+}
+
+/// Index of the first `c` in `s`, or `s.len()`.
+fn index_of(s: str, c: u8) -> u64 {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == c { return i }
+        i += 1
+    }
+    n
+}
+
+/// Long options that take the next argument as their value when no `=value` is given.
+fn takes_value(name: str) -> bool {
+    match name {
+        "histfile" | "query" | "limit" | "rows" | "out-fd" | "profile" | "config-file" | "data-dir" | "status" | "duration-ms" | "cwd" | "aliases" | "entries" => true,
+        "github" | "gist" | "git" | "local" | "proto" | "rev" | "tag" | "branch" | "dir" | "use" | "apply" | "profiles" => true,
+        _ => false,
+    }
+}
+
+/// Parses arguments. Options may appear anywhere before `--`; everything after `--` is
+/// text. Short flags carry no value: `-abc` is `-a -b -c`.
+pub fn parse_args(args: [str]) -> Args {
+    let opts: Vec<Opt> = []
+    let rest: Vec<str> = []
+    let only_rest = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if only_rest || a == "-" || !a.starts_with("-") {
+            rest.push(a.clone())
+        } else if a == "--" {
+            only_rest = true
+        } else if a.starts_with("--") {
+            let body = a[2..]
+            let eq = index_of(body, 61u8)
+            if eq < body.len() {
+                opts.push(Opt { name: body[..eq].clone(), value: body[eq + 1..].clone() })
+            } else if takes_value(body) && i + 1 < args.len() {
+                opts.push(Opt { name: body.clone(), value: args[i + 1].clone() })
+                i += 1
+            } else {
+                opts.push(Opt { name: body.clone(), value: "" })
+            }
+        } else {
+            let j: u64 = 1
+            while j < a.len() {
+                opts.push(Opt { name: a[j..j + 1].clone(), value: "" })
+                j += 1
+            }
+        }
+        i += 1
+    }
+    Args { opts, rest }
+}
+
+pub fn Args.has(a: Args, name: str) -> bool {
+    for o in a.opts {
+        if o.name == name { return true }
+    }
+    false
+}
+
+/// The value of the first `--name` option.
+pub fn Args.value(a: Args, name: str) -> Option<str> {
+    for o in a.opts {
+        if o.name == name { return .Some(o.value.clone()) }
+    }
+    .None
+}
+
+/// The values of every `--name` option, in order.
+pub fn Args.values(a: Args, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in a.opts {
+        if o.name == name { out.push(o.value.clone()) }
+    }
+    out
+}
+
+/// The positional arguments joined with single spaces.
+pub fn Args.text(a: Args) -> str {
+    std.text.join(a.rest, " ")
+}
+
+const USAGE: str = r#"bloodline 0.1.0 - a modern line-editing layer for zsh, written in Blood
+
+usage: bloodline <command> [options] [--] [text]
+
+commands:
+  init zsh              print the zsh integration script
+  highlight [text]      print region_highlight entries for a command line
+  suggest [text]        print the best history continuation for a prefix
+  history               fuzzy history search; prints the selected command
+  prompt left|right     print the left or right prompt
+  plugin <subcommand>   manage zsh plugins (sheldon-compatible plugins.toml)
+  version               print the version
+  help                  print this help
+
+Add --help to a command for its options.
+"#
+
+const HELP_HIGHLIGHT: str = r#"usage: bloodline highlight [--] [text]
+
+Prints zsh region_highlight entries ("START END ATTRS", character offsets, end
+exclusive) for a command line. Without text the line is read from standard input.
+
+environment:
+  BLOODLINE_ALIASES      colon-separated alias names, highlighted as aliases
+  BLOODLINE_HL_<KIND>    override a colour, e.g. BLOODLINE_HL_COMMAND=fg=green,bold
+                         (COMMAND BUILTIN ALIAS RESERVED PRECOMMAND ASSIGN OPTION
+                         LONG_OPTION QUOTED SUBST GLOB HISTORY PATH REDIR COMMENT
+                         UNKNOWN)
+"#
+
+const HELP_SUGGEST: str = r#"usage: bloodline suggest [--stdin] [--histfile PATH] [--] [text]
+
+Prints what the most recent history entry that starts with the text still needs to
+complete it, or nothing when there is no such entry.
+
+options:
+  --stdin          read NUL-terminated entries (newest first) from standard input and
+                   search them before the history file
+  --histfile PATH  history file (default: $HISTFILE, then ~/.zsh_history)
+"#
+
+const HELP_PROMPT: str = r#"usage: bloodline prompt left|right [options]
+
+Prints the left or right prompt in zsh prompt syntax.
+
+options:
+  --status N        exit status of the last command (left)
+  --duration-ms N   how long the last command took (right)
+
+environment:
+  BLOODLINE_PROMPT_SYMBOL   prompt symbol (default: a chevron)
+  BLOODLINE_PROMPT_DEPTH    path components to keep (default: 4)
+  BLOODLINE_PROMPT_GIT      set to 0 to leave git state out
+"#
+
+const STDIN_CAP: u64 = 67108864u64
+
+fn print(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ()
+}
+
+fn die(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodline: $msg")
+    1
+}
+
+fn read_stdin() -> std.bytes.Bytes needs { std.sys.Stdio } {
+    try { std.sys.Stdio.read_all_bytes(STDIN_CAP)? } catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+}
+
+/// `s` without one trailing newline (and a carriage return before it).
+fn strip_eol(s: str) -> str {
+    let n = s.len()
+    if n > 0 && s.byte(n - 1) == 10u8 {
+        let end = n - 1
+        if end > 0 && s.byte(end - 1) == 13u8 { end -= 1 }
+        return s[..end].clone()
+    }
+    s.clone()
+}
+
+/// Whether `p` names an existing file, with a leading `~` expanded.
+fn path_exists(p: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let full = if p == "~" || p.starts_with("~/") {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.is_empty() { return false }
+        if p == "~" { home } else { std.path.join(home, p[2..].clone()) }
+    } else {
+        p.clone()
+    }
+    std.sys.Fs.exists(full) ?? false
+}
+
+/// The history file to read: `--histfile`, then `$HISTFILE`, then `~/.zsh_history`.
+fn history_path(a: Args) -> str needs { std.sys.Env } {
+    let given = a.value("histfile") ?? ""
+    if !given.is_empty() { return given }
+    let env = std.sys.Env.var("HISTFILE") ?? ""
+    if !env.is_empty() { return env }
+    std.path.join(std.sys.Env.var("HOME") ?? "", ".zsh_history")
+}
+
+fn cmd_highlight(a: Args) -> u8 needs { std.sys.Host } {
+    if a.has("help") {
+        print(HELP_HIGHLIGHT)
+        return 0
+    }
+    let line = if a.rest.is_empty() { strip_eol(std.text.from_utf8_lossy(read_stdin().view_of())) } else { a.text() }
+    let alias_list = a.value("aliases") ?? std.sys.Env.var("BLOODLINE_ALIASES") ?? ""
+    let aliases: Vec<str> = if alias_list.is_empty() { [] } else { alias_list.split(":") }
+    let spans = resolve_paths(line, lex(line, aliases), { p => path_exists(p) })
+    print(render(line, spans, Theme.from_env()))
+    0
+}
+
+fn cmd_suggest(a: Args) -> u8 needs { std.sys.Host } {
+    if a.has("help") {
+        print(HELP_SUGGEST)
+        return 0
+    }
+    let prefix = a.text()
+    if prefix.is_empty() { return 0 }
+    let recent: Vec<str> = if a.has("stdin") { parse_nul(read_stdin().view_of()) } else { [] }
+    let raw: Vec<u8> = try { std.sys.Fs.read(history_path(a))? } catch { std.sys.IoError { .. } => Vec.new<u8>() }
+    let s = suggest(prefix, recent, raw)
+    if !s.is_empty() { print(s) }
+    0
+}
+
+fn cmd_prompt(a: Args) -> u8 needs { std.sys.Host } {
+    if a.has("help") {
+        print(HELP_PROMPT)
+        return 0
+    }
+    let side = if a.rest.is_empty() { "left" } else { a.rest[0].clone() }
+    let status = parse_count(a.value("status") ?? "0")
+    let duration = parse_count(a.value("duration-ms") ?? "0")
+    if side == "right" {
+        print(right(duration))
+        return 0
+    }
+    if side != "left" { return die("prompt: expected 'left' or 'right'") }
+    let cwd = a.value("cwd") ?? std.sys.Env.var("PWD") ?? "."
+    let home = std.sys.Env.var("HOME") ?? ""
+    let symbol = std.sys.Env.var("BLOODLINE_PROMPT_SYMBOL") ?? "❯"
+    let depth = parse_count(std.sys.Env.var("BLOODLINE_PROMPT_DEPTH") ?? "4")
+    let g = if (std.sys.Env.var("BLOODLINE_PROMPT_GIT") ?? "") == "0" {
+        GitInfo {}
+    } else {
+        match git_info(cwd) {
+            .Some(info) => info,
+            .None => GitInfo {},
+        }
+    }
+    print(left(status, cwd, home, g, symbol, depth))
+    0
+}
+
+const HELP_PLUGIN: str = r#"usage: bloodline plugin <subcommand> [options]
+
+Manages zsh plugins from a sheldon-compatible plugins.toml.
+
+subcommands:
+  init                 create a config file
+  list                 list the plugins and whether they are installed
+  add NAME             add a plugin (see the options below)
+  remove NAME          remove a plugin from the config
+  lock                 install missing plugins and write the lock file
+  update [NAME...]     update all plugins, or the named ones
+  source               print the zsh script that loads the plugins
+  info NAME            show one plugin in detail
+
+sources (add):
+  --github OWNER/REPO   --gist ID   --git URL   --local DIR
+
+plugin options (add):
+  --proto https|ssh|git  --rev SHA  --tag TAG  --branch NAME  --dir PATH
+  --use GLOB  --apply TEMPLATE  --profiles NAME
+
+common options:
+  --profile NAME       only plugins of this profile
+  --config-file PATH   config file (default: $BLOODLINE_CONFIG_FILE, then
+                       ~/.config/bloodline/plugins.toml, then ~/.config/sheldon/plugins.toml)
+  --data-dir PATH      where plugins are cloned (default: ~/.local/share/bloodline)
+
+lock options:
+  --update             fetch the latest of every plugin
+  --reinstall          clone every plugin again
+"#
+
+fn dir_of(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == 47u8 { return path[..i].clone() }
+    }
+    ""
+}
+
+/// Creates the directory `path` lives in.
+fn ensure_dir(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let dir = dir_of(path)
+    if dir.is_empty() { return true }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bloodline: cannot create $dir: ${kind.message()}")
+            false
+        }
+    }
+}
+
+fn spaces(n: u64) -> str {
+    let s = ""
+    for i in 0..n { s.push(" ") }
+    s
+}
+
+fn write_file(path: str, text: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bloodline: cannot write $path: ${kind.message()}")
+            false
+        }
+    }
+}
+
+fn plugin_config_path(explicit: Option<str>, home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if explicit is .Some(p) { return expand_tilde(p, home) }
+    if std.sys.Env.var("BLOODLINE_CONFIG_FILE") is .Some(p) { return expand_tilde(p, home) }
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    let own = std.path.join(base, "bloodline/plugins.toml")
+    if exists_path(own) { return own }
+    let sheldon = std.path.join(base, "sheldon/plugins.toml")
+    if exists_path(sheldon) { return sheldon }
+    own
+}
+
+fn plugin_data_path(explicit: Option<str>, home: str) -> str needs { std.sys.Env } {
+    if explicit is .Some(p) { return expand_tilde(p, home) }
+    if std.sys.Env.var("BLOODLINE_DATA_DIR") is .Some(p) { return expand_tilde(p, home) }
+    let base = std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(home, ".local/share")
+    std.path.join(base, "bloodline")
+}
+
+/// Reads and parses the config; says why and returns `.None` when it cannot.
+fn load_config(path: str) -> Option<Config> needs { std.sys.Fs, std.sys.Stdio } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bloodline: cannot read $path")
+            return .None
+        }
+    }
+    try {
+        .Some(parse_config(text)?)
+    } catch {
+        toml.Error { line, col, msg, .. } => {
+            std.sys.Stdio.eprintln("bloodline: $path:$line:$col: $msg")
+            .None
+        }
+    }
+}
+
+fn show_warnings(c: Config) needs { std.sys.Stdio } {
+    for w in c.warnings {
+        std.sys.Stdio.eprintln("bloodline: warning: $w")
+    }
+}
+
+fn read_lock(path: str) -> Lock needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { return Lock {} }
+    }
+    try {
+        std.json.decode<Lock>(text)?
+    } catch {
+        std.json.Bad { .. } => Lock {}
+    }
+}
+
+fn toml_string_array(items: Vec<str>) -> str {
+    let out = "["
+    let first = true
+    for s in items {
+        if !first { out.push(", ") }
+        first = false
+        out.push(toml.format_toml_string(s))
+    }
+    out.push("]")
+    out
+}
+
+fn plugin_init(config: str) -> u8 needs { std.sys.Host } {
+    if exists_path(config) { return die("$config already exists") }
+    if !ensure_dir(config) { return 1 }
+    if !write_file(config, "shell = \"zsh\"\n\n[plugins]\n") { return 1 }
+    print("created $config\n")
+    0
+}
+
+fn plugin_list(paths: Paths) -> u8 needs { std.sys.Host } {
+    let cfg = match load_config(paths.config) {
+        .Some(c) => c,
+        .None => { return 1 }
+    }
+    show_warnings(cfg)
+    let lock = read_lock(lock_path(paths.data, paths.profile))
+    let width: u64 = 0
+    for p in cfg.plugins {
+        if p.name.len() > width { width = p.name.len() }
+    }
+    print("config: ${paths.config}\n")
+    if !paths.profile.is_empty() { print("profile: ${paths.profile}\n") }
+    for p in cfg.plugins {
+        let line = p.name.clone()
+        line.push(spaces(width - p.name.len() + 2))
+        line.push(describe(p.source))
+        line.push("  ")
+        line.push(match p.source {
+            .Local { .. } => "linked",
+            .Invalid { .. } => "invalid",
+            _ => {
+                let state = "not locked"
+                for l in lock.plugins {
+                    if l.name == p.name {
+                        let short = if l.commit.len() > 7 { l.commit[..7].clone() } else { l.commit.clone() }
+                        state = "installed $short"
+                    }
+                }
+                state
+            }
+        })
+        if !is_active(p, paths.profile) { line.push("  (inactive)") }
+        print("$line\n")
+    }
+    0
+}
+
+fn plugin_info(a: Args, paths: Paths) -> u8 needs { std.sys.Host } {
+    if a.rest.len() < 2 { return die("plugin info: expected a plugin name") }
+    let name = a.rest[1].clone()
+    let cfg = match load_config(paths.config) {
+        .Some(c) => c,
+        .None => { return 1 }
+    }
+    for p in cfg.plugins {
+        if p.name != name { continue }
+        print("name:     $name\n")
+        print("source:   ${describe(p.source)}\n")
+        let url = clone_url(p.source, p.proto)
+        if !url.is_empty() { print("url:      $url\n") }
+        if !p.rev.is_empty() { print("rev:      ${p.rev}\n") }
+        if !p.tag.is_empty() { print("tag:      ${p.tag}\n") }
+        if !p.branch.is_empty() { print("branch:   ${p.branch}\n") }
+        if !p.dir.is_empty() { print("dir:      ${p.dir}\n") }
+        if !p.use_globs.is_empty() { print("use:      ${std.text.join(p.use_globs, ", ")}\n") }
+        if !p.apply.is_empty() { print("apply:    ${std.text.join(p.apply, ", ")}\n") }
+        if !p.profiles.is_empty() { print("profiles: ${std.text.join(p.profiles, ", ")}\n") }
+        print("active:   ${is_active(p, paths.profile)}\n")
+        let lock = read_lock(lock_path(paths.data, paths.profile))
+        for l in lock.plugins {
+            if l.name == name { print("commit:   ${l.commit}\n") }
+        }
+        return 0
+    }
+    die("no plugin named '$name'")
+}
+
+fn plugin_add(a: Args, config: str) -> u8 needs { std.sys.Host } {
+    if a.rest.len() < 2 { return die("plugin add: expected a plugin name") }
+    let name = a.rest[1].clone()
+    if name.is_empty() { return die("plugin add: the name is empty") }
+    let fields: Vec<(str, str)> = []
+    let sources: u64 = 0
+    if a.value("github") is .Some(v) {
+        fields.push(("github", toml.format_toml_string(v)))
+        sources += 1
+    }
+    if a.value("gist") is .Some(v) {
+        fields.push(("gist", toml.format_toml_string(v)))
+        sources += 1
+    }
+    if a.value("git") is .Some(v) {
+        fields.push(("git", toml.format_toml_string(v)))
+        sources += 1
+    }
+    if a.value("local") is .Some(v) {
+        fields.push(("local", toml.format_toml_string(v)))
+        sources += 1
+    }
+    if sources != 1 { return die("plugin add: expected exactly one of --github, --gist, --git, --local") }
+    let refs: u64 = 0
+    if a.value("rev") is .Some(v) {
+        fields.push(("rev", toml.format_toml_string(v)))
+        refs += 1
+    }
+    if a.value("tag") is .Some(v) {
+        fields.push(("tag", toml.format_toml_string(v)))
+        refs += 1
+    }
+    if a.value("branch") is .Some(v) {
+        fields.push(("branch", toml.format_toml_string(v)))
+        refs += 1
+    }
+    if refs > 1 { return die("plugin add: --rev, --tag and --branch are mutually exclusive") }
+    if a.value("proto") is .Some(v) { fields.push(("proto", toml.format_toml_string(v))) }
+    if a.value("dir") is .Some(v) { fields.push(("dir", toml.format_toml_string(v))) }
+    if !a.values("use").is_empty() { fields.push(("use", toml_string_array(a.values("use")))) }
+    if !a.values("apply").is_empty() { fields.push(("apply", toml_string_array(a.values("apply")))) }
+    if !a.values("profiles").is_empty() { fields.push(("profiles", toml_string_array(a.values("profiles")))) }
+    let text = if exists_path(config) {
+        try {
+            std.sys.Fs.read_text(config)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { return die("cannot read $config") }
+        }
+    } else {
+        "shell = \"zsh\"\n\n[plugins]\n"
+    }
+    let existing = try {
+        parse_config(text)?
+    } catch {
+        toml.Error { line, col, msg, .. } => {
+            std.sys.Stdio.eprintln("bloodline: $config:$line:$col: $msg")
+            return 1
+        }
+    }
+    for p in existing.plugins {
+        if p.name == name { return die("plugin '$name' already exists") }
+    }
+    let added = try {
+        add_plugin_text(text, name, move fields)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodline: cannot edit $config: $e")
+            return 1
+        }
+    }
+    if !ensure_dir(config) || !write_file(config, added) { return 1 }
+    print("added $name to $config\n")
+    0
+}
+
+fn plugin_remove(a: Args, config: str) -> u8 needs { std.sys.Host } {
+    if a.rest.len() < 2 { return die("plugin remove: expected a plugin name") }
+    let name = a.rest[1].clone()
+    let text = try {
+        std.sys.Fs.read_text(config)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { return die("cannot read $config") }
+    }
+    let removed = try {
+        remove_plugin_text(text, name)?
+    } catch {
+        toml.EditError.NotFound { .. } => { return die("plugin '$name' is not in $config") }
+        e => {
+            std.sys.Stdio.eprintln("bloodline: cannot edit $config: $e")
+            return 1
+        }
+    }
+    if !write_file(config, removed) { return 1 }
+    print("removed $name from $config\n")
+    0
+}
+
+fn plugin_sync(a: Args, paths: Paths, mode: Mode) -> u8 needs { std.sys.Host } {
+    let cfg = match load_config(paths.config) {
+        .Some(c) => c,
+        .None => { return 1 }
+    }
+    show_warnings(cfg)
+    let only: Vec<str> = []
+    for i in 1..a.rest.len() {
+        only.push(a.rest[i].clone())
+    }
+    for name in only {
+        let known = false
+        for p in cfg.plugins {
+            if p.name == name { known = true }
+        }
+        if !known { return die("no plugin named '$name'") }
+    }
+    let path = lock_path(paths.data, paths.profile)
+    // A full lock records exactly the active plugins; updating named ones keeps the rest.
+    let lock = if only.is_empty() { Lock {} } else { read_lock(path) }
+    let failed: u64 = 0
+    for p in cfg.plugins {
+        if !is_active(p, paths.profile) { continue }
+        if !only.is_empty() && !only.contains(p.name) { continue }
+        let r = try {
+            install(p, paths.data, paths.home, mode)?
+        } catch {
+            std.sys.IoError { kind, .. } => Installed { error: kind.message() }
+        }
+        if !r.error.is_empty() {
+            std.sys.Stdio.eprintln("bloodline: plugin '${p.name}': ${r.error}")
+            failed += 1
+            continue
+        }
+        std.sys.Stdio.eprintln("  ${r.status} ${p.name}")
+        lock.plugins.retain({ l => l.name != p.name })
+        let where = match p.source {
+            .Local { path } => expand_tilde(path, paths.home),
+            _ => repo_subdir(clone_url(p.source, p.proto)),
+        }
+        lock.plugins.push(LockedPlugin { name: p.name.clone(), kind: source_kind(p.source), url: r.url.clone(), commit: r.commit.clone(), dir: where })
+    }
+    if failed > 0 { return 1 }
+    let text = std.json.encode(lock)
+    text.push("\n")
+    if !write_file(path, text) { return 1 }
+    std.sys.Stdio.eprintln("LOCKED $path")
+    0
+}
+
+fn plugin_source(paths: Paths) -> u8 needs { std.sys.Host } {
+    let cfg = match load_config(paths.config) {
+        .Some(c) => c,
+        .None => { return 1 }
+    }
+    show_warnings(cfg)
+    let lines: Vec<str> = []
+    let missing: Vec<str> = []
+    for p in cfg.plugins {
+        if !is_active(p, paths.profile) { continue }
+        if p.source is .Invalid { reason } {
+            std.sys.Stdio.eprintln("bloodline: plugin '${p.name}': $reason; skipping it")
+            continue
+        }
+        let root = plugin_root(p, paths.data, paths.home)
+        if !is_dir(root) {
+            missing.push(p.name.clone())
+            continue
+        }
+        let files = plugin_files(p, root, cfg.match_globs)
+        let s = if p.apply.is_empty() { plugin_script(root, files, cfg.apply) } else { plugin_script(root, files, p.apply) }
+        for t in s.unsupported {
+            std.sys.Stdio.eprintln("bloodline: plugin '${p.name}': template '$t' is not supported; skipping it")
+        }
+        for l in s.lines {
+            lines.push(l.clone())
+        }
+    }
+    if !missing.is_empty() {
+        std.sys.Stdio.eprintln("bloodline: not installed: ${std.text.join(missing, ", ")} (run 'bloodline plugin lock')")
+        return 1
+    }
+    for l in lines {
+        print("$l\n")
+    }
+    0
+}
+
+const HELP_HISTORY: str = r#"usage: bloodline history [--entries FILE] [--histfile PATH] [--query TEXT] [--out-fd N]
+
+Shows a full-screen fuzzy search over the shell history and prints the selected command.
+The terminal is read from standard input and drawn on standard output.
+
+options:
+  --entries FILE   read NUL-terminated entries (newest first) from FILE and put them
+                   before the history file
+  --histfile PATH  history file (default: $HISTFILE, then ~/.zsh_history)
+  --query TEXT     start with this query
+  --out-fd N       write the selection to this file descriptor instead of standard output
+"#
+
+fn cmd_history(a: Args) -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    if a.has("help") {
+        print(HELP_HISTORY)
+        return 0
+    }
+    let recent: Vec<str> = match a.value("entries") {
+        .Some(path) => {
+            let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => Vec.new<u8>() }
+            parse_nul(bytes)
+        }
+        .None => [],
+    }
+    let raw: Vec<u8> = try { std.sys.Fs.read(history_path(a))? } catch { std.sys.IoError { .. } => Vec.new<u8>() }
+    let all = recent
+    all.append_move(move unique_newest_first(parse(raw)))
+    let entries = unique_in_order(all)
+    if entries.is_empty() { return die("history: there is nothing to search") }
+    let query = a.value("query") ?? ""
+    match pick(move entries, move query) {
+        .Some(text) => {
+            let fd_text = a.value("out-fd") ?? ""
+            if fd_text.is_empty() {
+                print("$text\n")
+                return 0
+            }
+            let fd = try { std.num.parse_i64(fd_text)? } catch { std.Malformed { .. } | std.Overflow { .. } => { return die("history: --out-fd expects a file descriptor number") } }
+            let handle = std.os.from_raw(fd.to_i32())
+            let written = try {
+                std.sys.Fs.write_all(handle, std.bytes.of_str(text))?
+                true
+            } catch {
+                std.sys.IoError { .. } => { false }
+            }
+            std.sys.Fs.close_quiet(move handle)
+            if written { 0 } else { die("history: cannot write to file descriptor $fd") }
+        }
+        .None => 1,
+    }
+}
+
+fn cmd_init(a: Args) -> u8 needs { std.sys.Host } {
+    let shell = if a.rest.is_empty() { "zsh" } else { a.rest[0].clone() }
+    if shell != "zsh" { return die("init: only zsh is supported") }
+    print(ZSH_INIT)
+    0
+}
+
+fn cmd_plugin(a: Args) -> u8 needs { std.sys.Host } {
+    if a.has("help") || a.rest.is_empty() {
+        print(HELP_PLUGIN)
+        return if a.rest.is_empty() { 2 } else { 0 }
+    }
+    let sub = a.rest[0].clone()
+    let home = std.sys.Env.var("HOME") ?? ""
+    let profile = a.value("profile") ?? std.sys.Env.var("BLOODLINE_PROFILE") ?? ""
+    let config = plugin_config_path(a.value("config-file"), home)
+    let data = plugin_data_path(a.value("data-dir"), home)
+    if sub != "init" && sub != "add" && !exists_path(config) {
+        return die("no config file at $config (run 'bloodline plugin init' to create one)")
+    }
+    let paths = Paths { config, data, home, profile }
+    match sub {
+        "init" => plugin_init(paths.config),
+        "add" => plugin_add(a, paths.config),
+        "remove" => plugin_remove(a, paths.config),
+        "list" => plugin_list(paths),
+        "info" => plugin_info(a, paths),
+        "lock" => plugin_sync(a, paths, if a.has("reinstall") { .Reinstall } else if a.has("update") { .Update } else { .Lock }),
+        "update" => plugin_sync(a, paths, .Update),
+        "source" => plugin_source(paths),
+        _ => die("plugin: unknown subcommand '$sub'"),
+    }
+}
+
+/// Runs the command named by `args[0]`; `args` excludes the program name.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    if args.is_empty() {
+        print(USAGE)
+        return 0
+    }
+    let cmd = args[0].clone()
+    let rest: Vec<str> = []
+    for i in 1..args.len() {
+        rest.push(args[i].clone())
+    }
+    match cmd {
+        "highlight" => cmd_highlight(parse_args(rest)),
+        "suggest" => cmd_suggest(parse_args(rest)),
+        "prompt" => cmd_prompt(parse_args(rest)),
+        "plugin" => cmd_plugin(parse_args(rest)),
+        "init" => cmd_init(parse_args(rest)),
+        "history" => cmd_history(parse_args(rest)),
+        "version" | "--version" | "-V" => {
+            print("bloodline $VERSION\n")
+            0
+        }
+        "help" | "--help" | "-h" => {
+            print(USAGE)
+            0
+        }
+        _ => {
+            std.sys.Stdio.eprintln("bloodline: unknown command '$cmd'")
+            std.sys.Stdio.eprintln("run 'bloodline help' for the list of commands")
+            2
+        }
+    }
+}

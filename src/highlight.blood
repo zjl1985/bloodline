@@ -1,0 +1,719 @@
+namespace bloodline
+
+// Syntax highlighting for a zsh command line: a small lexer that turns the line into
+// spans, and a renderer that prints them as zsh `region_highlight` entries
+// (`START END ATTRS`, character offsets, end exclusive).
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Command,
+    Builtin,
+    Alias,
+    Reserved,
+    Precommand,
+    Assign,
+    Option,
+    LongOption,
+    Quoted,
+    Subst,
+    Glob,
+    History,
+    Path,
+    Redir,
+    Comment,
+    Unknown,
+    /// A command given as a path: `Path` once `resolve_paths` finds the file, else `Unknown`.
+    CommandPath,
+    /// An argument that may name a file: `Path` once `resolve_paths` finds it, else dropped.
+    Word,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+    pub kind: Kind,
+}
+
+/// Colours for each token class, as zsh highlight specifications.
+pub struct Theme {
+    pub command: str = "fg=green",
+    pub builtin: str = "fg=green",
+    pub alias: str = "fg=green",
+    pub reserved: str = "fg=yellow",
+    pub precommand: str = "fg=green,underline",
+    pub assign: str = "fg=white",
+    pub option: str = "fg=cyan",
+    pub long_option: str = "fg=cyan",
+    pub quoted: str = "fg=yellow",
+    pub subst: str = "fg=cyan",
+    pub glob: str = "fg=blue,bold",
+    pub history: str = "fg=blue,bold",
+    pub path: str = "fg=blue,underline",
+    pub redir: str = "fg=yellow",
+    pub comment: str = "fg=8",
+    pub unknown: str = "fg=red,bold",
+}
+
+pub fn Theme.attrs(t: Theme, kind: Kind) -> str {
+    match kind {
+        .Command => t.command.clone(),
+        .Builtin => t.builtin.clone(),
+        .Alias => t.alias.clone(),
+        .Reserved => t.reserved.clone(),
+        .Precommand => t.precommand.clone(),
+        .Assign => t.assign.clone(),
+        .Option => t.option.clone(),
+        .LongOption => t.long_option.clone(),
+        .Quoted => t.quoted.clone(),
+        .Subst => t.subst.clone(),
+        .Glob => t.glob.clone(),
+        .History => t.history.clone(),
+        .Path => t.path.clone(),
+        .Redir => t.redir.clone(),
+        .Comment => t.comment.clone(),
+        .Unknown => t.unknown.clone(),
+        .CommandPath => t.unknown.clone(),
+        .Word => "",
+    }
+}
+
+/// The default theme with any `BLOODLINE_HL_<KIND>` overrides from the environment
+/// (`BLOODLINE_HL_COMMAND=fg=green,bold`).
+pub fn Theme.from_env() -> Theme needs { std.sys.Env } {
+    let t = Theme {}
+    t.command = std.sys.Env.var("BLOODLINE_HL_COMMAND") ?? t.command
+    t.builtin = std.sys.Env.var("BLOODLINE_HL_BUILTIN") ?? t.builtin
+    t.alias = std.sys.Env.var("BLOODLINE_HL_ALIAS") ?? t.alias
+    t.reserved = std.sys.Env.var("BLOODLINE_HL_RESERVED") ?? t.reserved
+    t.precommand = std.sys.Env.var("BLOODLINE_HL_PRECOMMAND") ?? t.precommand
+    t.assign = std.sys.Env.var("BLOODLINE_HL_ASSIGN") ?? t.assign
+    t.option = std.sys.Env.var("BLOODLINE_HL_OPTION") ?? t.option
+    t.long_option = std.sys.Env.var("BLOODLINE_HL_LONG_OPTION") ?? t.long_option
+    t.quoted = std.sys.Env.var("BLOODLINE_HL_QUOTED") ?? t.quoted
+    t.subst = std.sys.Env.var("BLOODLINE_HL_SUBST") ?? t.subst
+    t.glob = std.sys.Env.var("BLOODLINE_HL_GLOB") ?? t.glob
+    t.history = std.sys.Env.var("BLOODLINE_HL_HISTORY") ?? t.history
+    t.path = std.sys.Env.var("BLOODLINE_HL_PATH") ?? t.path
+    t.redir = std.sys.Env.var("BLOODLINE_HL_REDIR") ?? t.redir
+    t.comment = std.sys.Env.var("BLOODLINE_HL_COMMENT") ?? t.comment
+    t.unknown = std.sys.Env.var("BLOODLINE_HL_UNKNOWN") ?? t.unknown
+    t
+}
+
+/// Spans that refine a larger one (quotes, expansions, globs) are printed last so
+/// that they win over the word they sit in.
+fn is_part(k: Kind) -> bool {
+    match k {
+        .Quoted | .Subst | .Glob | .History | .Unknown => true,
+        _ => false,
+    }
+}
+
+/// Byte offset -> character offset, with one extra slot for the end of the line.
+fn char_map(line: str) -> Vec<u64> {
+    let n = line.len()
+    let map = Vec.with_capacity<u64>(n + 1)
+    let chars: u64 = 0
+    for i in 0..n {
+        map.push(chars)
+        if (line.byte(i) & 0xC0u8) != 0x80u8 {
+            chars += 1
+        }
+    }
+    map.push(chars)
+    map
+}
+
+/// Renders spans as newline-separated `START END ATTRS` lines in character offsets.
+pub fn render(line: str, spans: Vec<Span>, theme: Theme) -> str {
+    let map = char_map(line)
+    let out = ""
+    for pass in 0..2 {
+        for s in spans {
+            let attrs = theme.attrs(s.kind)
+            if is_part(s.kind) == (pass == 1) && s.end > s.start && !attrs.is_empty() {
+                out.push("${map[s.start]} ${map[s.end]} $attrs\n")
+            }
+        }
+    }
+    out
+}
+
+const B_TAB: u8 = 9u8
+const B_NL: u8 = 10u8
+const B_CR: u8 = 13u8
+const B_SPACE: u8 = 32u8
+const B_BANG: u8 = 33u8
+const B_DQUOTE: u8 = 34u8
+const B_HASH: u8 = 35u8
+const B_DOLLAR: u8 = 36u8
+const B_PERCENT: u8 = 37u8
+const B_AMP: u8 = 38u8
+const B_SQUOTE: u8 = 39u8
+const B_LPAREN: u8 = 40u8
+const B_RPAREN: u8 = 41u8
+const B_STAR: u8 = 42u8
+const B_PLUS: u8 = 43u8
+const B_MINUS: u8 = 45u8
+const B_SLASH: u8 = 47u8
+const B_ZERO: u8 = 48u8
+const B_NINE: u8 = 57u8
+const B_SEMI: u8 = 59u8
+const B_LT: u8 = 60u8
+const B_EQ: u8 = 61u8
+const B_GT: u8 = 62u8
+const B_QUESTION: u8 = 63u8
+const B_AT: u8 = 64u8
+const B_UPPER_A: u8 = 65u8
+const B_UPPER_Z: u8 = 90u8
+const B_LBRACKET: u8 = 91u8
+const B_BACKSLASH: u8 = 92u8
+const B_RBRACKET: u8 = 93u8
+const B_CARET: u8 = 94u8
+const B_UNDERSCORE: u8 = 95u8
+const B_BTICK: u8 = 96u8
+const B_LOWER_A: u8 = 97u8
+const B_LOWER_Z: u8 = 122u8
+const B_LBRACE: u8 = 123u8
+const B_PIPE: u8 = 124u8
+const B_RBRACE: u8 = 125u8
+
+fn is_space(c: u8) -> bool { c == B_SPACE || c == B_TAB || c == B_CR }
+fn is_blank(c: u8) -> bool { is_space(c) || c == B_NL }
+fn is_digit(c: u8) -> bool { c >= B_ZERO && c <= B_NINE }
+fn is_alpha(c: u8) -> bool { (c >= B_LOWER_A && c <= B_LOWER_Z) || (c >= B_UPPER_A && c <= B_UPPER_Z) }
+fn is_name(c: u8) -> bool { is_alpha(c) || is_digit(c) || c == B_UNDERSCORE }
+fn is_meta(c: u8) -> bool {
+    c == B_PIPE || c == B_AMP || c == B_SEMI || c == B_LT || c == B_GT || c == B_LPAREN || c == B_RPAREN
+}
+
+/// Index just past the next `quote` at or after `from` (no escapes), or the line length.
+fn quote_end(line: str, from: u64, quote: u8) -> u64 {
+    let n = line.len()
+    loop (j: u64 = from) {
+        if j >= n { break n }
+        if line.byte(j) == quote { break j + 1 }
+        continue(j + 1)
+    }
+}
+
+/// Like `quote_end`, but a backslash escapes the byte after it.
+fn escaped_end(line: str, from: u64, quote: u8) -> u64 {
+    let n = line.len()
+    loop (j: u64 = from) {
+        if j >= n { break n }
+        let c = line.byte(j)
+        if c == B_BACKSLASH {
+            if j + 1 >= n { break n }
+            continue(j + 2)
+        }
+        if c == quote { break j + 1 }
+        continue(j + 1)
+    }
+}
+
+/// Index just past the `close` byte that matches the opener ending at `from`, honouring
+/// nesting, quotes and backslashes, and whether the group was closed. An unclosed group
+/// ends at the line length.
+fn group_span(line: str, from: u64, open: u8, close: u8) -> (u64, bool) {
+    let n = line.len()
+    loop (j: u64 = from, depth: u64 = 0) {
+        if j >= n { break (n, false) }
+        let c = line.byte(j)
+        if c == B_BACKSLASH {
+            if j + 1 >= n { break (n, false) }
+            continue(j + 2, depth)
+        } else if c == B_SQUOTE {
+            let e = quote_end(line, j + 1, B_SQUOTE)
+            if e >= n { break (n, false) }
+            continue(e, depth)
+        } else if c == B_DQUOTE {
+            let e = dquote_end(line, j + 1)
+            if e >= n { break (n, false) }
+            continue(e, depth)
+        } else if c == B_BTICK {
+            let e = escaped_end(line, j + 1, B_BTICK)
+            if e >= n { break (n, false) }
+            continue(e, depth)
+        } else if c == open {
+            continue(j + 1, depth + 1)
+        } else if c == close {
+            if depth == 0 { break (j + 1, true) }
+            continue(j + 1, depth - 1)
+        } else {
+            continue(j + 1, depth)
+        }
+    }
+}
+
+/// `group_span` for callers that only need to skip the group.
+fn group_end(line: str, from: u64, open: u8, close: u8) -> u64 {
+    let (end, _) = group_span(line, from, open, close)
+    end
+}
+
+/// Whether a run that starts at `from` and ends at `end` was closed by `quote`.
+fn closed_with(line: str, from: u64, end: u64, quote: u8) -> bool {
+    end > from && end <= line.len() && line.byte(end - 1) == quote
+}
+
+/// End of the expansion that starts with `$` at `j`: a group, a dollar-quoted string
+/// or a parameter. `j + 1` for a lone dollar.
+fn dollar_end(line: str, j: u64) -> u64 {
+    let n = line.len()
+    if j + 1 >= n { return j + 1 }
+    let d = line.byte(j + 1)
+    if d == B_LPAREN { return group_end(line, j + 2, B_LPAREN, B_RPAREN) }
+    if d == B_LBRACE { return group_end(line, j + 2, B_LBRACE, B_RBRACE) }
+    if d == B_SQUOTE { return escaped_end(line, j + 2, B_SQUOTE) }
+    if d == B_DQUOTE { return dquote_end(line, j + 2) }
+    if is_name(d) {
+        let k = j + 2
+        while k < n && is_name(line.byte(k)) { k += 1 }
+        return k
+    }
+    if is_digit(d) || d == B_QUESTION || d == B_HASH || d == B_DOLLAR || d == B_BANG || d == B_AT || d == B_STAR || d == B_MINUS || d == B_PLUS || d == B_CARET {
+        return j + 2
+    }
+    j + 1
+}
+
+/// Index just past the closing double quote of a run that starts at `from`, or the line
+/// length. Nested `$(...)`, `${...}` and backticks are skipped whole.
+fn dquote_end(line: str, from: u64) -> u64 {
+    let n = line.len()
+    loop (j: u64 = from) {
+        if j >= n { break n }
+        let c = line.byte(j)
+        if c == B_DQUOTE { break j + 1 }
+        if c == B_BACKSLASH {
+            if j + 1 >= n { break n }
+            continue(j + 2)
+        }
+        if c == B_DOLLAR {
+            continue(dollar_end(line, j))
+        }
+        if c == B_BTICK {
+            continue(escaped_end(line, j + 1, B_BTICK))
+        }
+        continue(j + 1)
+    }
+}
+
+/// End of a history expansion that starts with `!` at `j`. `j + 1` when the bang is
+/// not followed by an event designator (zsh leaves `!` alone before a blank, `=` or `(`).
+fn history_end(line: str, j: u64) -> u64 {
+    let n = line.len()
+    if j + 1 >= n { return j + 1 }
+    let d = line.byte(j + 1)
+    if is_blank(d) || d == B_EQ || d == B_LPAREN { return j + 1 }
+    if d == B_BANG { return j + 2 }
+    if d == B_QUESTION {
+        let k = j + 2
+        while k < n && line.byte(k) != B_QUESTION && !is_meta(line.byte(k)) { k += 1 }
+        return if k < n && line.byte(k) == B_QUESTION { k + 1 } else { k }
+    }
+    if d == B_LBRACE {
+        let k = j + 2
+        while k < n && line.byte(k) != B_RBRACE && !is_meta(line.byte(k)) { k += 1 }
+        return if k < n && line.byte(k) == B_RBRACE { k + 1 } else { k }
+    }
+    let k = j + 1
+    while k < n && (is_name(line.byte(k)) || line.byte(k) == B_DOLLAR || line.byte(k) == B_HASH || line.byte(k) == B_PERCENT || line.byte(k) == B_CARET || line.byte(k) == B_STAR || line.byte(k) == B_MINUS || line.byte(k) == B_PLUS) {
+        k += 1
+    }
+    k
+}
+
+/// Index just past the `]` of a bracket expression that starts at `j`, or `j` when it
+/// is not closed.
+fn bracket_end(line: str, j: u64) -> u64 {
+    let n = line.len()
+    let k = j + 1
+    if k < n && (line.byte(k) == B_BANG || line.byte(k) == B_CARET) { k += 1 }
+    if k < n && line.byte(k) == B_RBRACKET { k += 1 }
+    while k < n && line.byte(k) != B_RBRACKET && !is_blank(line.byte(k)) {
+        k += 1
+    }
+    if k < n && line.byte(k) == B_RBRACKET { k + 1 } else { j }
+}
+
+/// Scans a double-quoted run that starts at `from` (just past the opening quote),
+/// pushing spans for the expansions inside it. Returns the index past the closing quote.
+fn scan_dquote(line: str, from: u64, mut parts: Vec<Span>) -> u64 {
+    let n = line.len()
+    loop (j: u64 = from) {
+        if j >= n { break n }
+        let c = line.byte(j)
+        if c == B_DQUOTE { break j + 1 }
+        if c == B_BACKSLASH {
+            if j + 1 >= n { break n }
+            continue(j + 2)
+        }
+        if c == B_DOLLAR {
+            if j + 1 < n && (line.byte(j + 1) == B_LPAREN || line.byte(j + 1) == B_LBRACE) {
+                let (e, closed) = if line.byte(j + 1) == B_LPAREN { group_span(line, j + 2, B_LPAREN, B_RPAREN) } else { group_span(line, j + 2, B_LBRACE, B_RBRACE) }
+                parts.push(Span { start: j, end: e, kind: if closed { .Subst } else { .Unknown } })
+                continue(e)
+            }
+            continue(dollar_end(line, j))
+        }
+        if c == B_BTICK {
+            let e = escaped_end(line, j + 1, B_BTICK)
+            parts.push(Span { start: j, end: e, kind: if closed_with(line, j + 1, e, B_BTICK) { .Subst } else { .Unknown } })
+            continue(e)
+        }
+        if c == B_BANG {
+            let e = history_end(line, j)
+            if e > j + 1 {
+                parts.push(Span { start: j, end: e, kind: .History })
+            }
+            continue(e)
+        }
+        continue(j + 1)
+    }
+}
+
+/// Scans an expansion that starts with `$` at `j`, pushing a span for groups and
+/// dollar-quoted strings. Returns the index past it.
+fn scan_dollar(line: str, j: u64, mut parts: Vec<Span>) -> u64 {
+    if j + 1 >= line.len() { return j + 1 }
+    let d = line.byte(j + 1)
+    if d == B_LPAREN || d == B_LBRACE {
+        let (e, closed) = if d == B_LPAREN { group_span(line, j + 2, B_LPAREN, B_RPAREN) } else { group_span(line, j + 2, B_LBRACE, B_RBRACE) }
+        parts.push(Span { start: j, end: e, kind: if closed { .Subst } else { .Unknown } })
+        return e
+    }
+    if d == B_SQUOTE {
+        let e = escaped_end(line, j + 2, B_SQUOTE)
+        parts.push(Span { start: j, end: e, kind: if closed_with(line, j + 2, e, B_SQUOTE) { .Quoted } else { .Unknown } })
+        return e
+    }
+    if d == B_DQUOTE {
+        let inner: Vec<Span> = []
+        let e = scan_dquote(line, j + 2, mut inner)
+        parts.push(Span { start: j, end: e, kind: if closed_with(line, j + 2, e, B_DQUOTE) { .Quoted } else { .Unknown } })
+        parts.append_move(move inner)
+        return e
+    }
+    dollar_end(line, j)
+}
+
+/// Scans one word that starts at `from`, pushing spans for its quoted, expanded, glob
+/// and history parts. Returns the index past the word and whether it is a plain literal
+/// (no quotes, expansions, globs or escapes).
+fn scan_word(line: str, from: u64, mut parts: Vec<Span>) -> (u64, bool) {
+    let n = line.len()
+    loop (j: u64 = from, literal: bool = true) {
+        if j >= n { break (j, literal) }
+        let c = line.byte(j)
+        if is_blank(c) || is_meta(c) { break (j, literal) }
+        if c == B_BACKSLASH {
+            if j + 1 >= n { break (n, literal) }
+            continue(j + 2, false)
+        }
+        if c == B_SQUOTE {
+            let e = quote_end(line, j + 1, B_SQUOTE)
+            parts.push(Span { start: j, end: e, kind: if closed_with(line, j + 1, e, B_SQUOTE) { .Quoted } else { .Unknown } })
+            continue(e, false)
+        }
+        if c == B_DQUOTE {
+            let inner: Vec<Span> = []
+            let e = scan_dquote(line, j + 1, mut inner)
+            parts.push(Span { start: j, end: e, kind: if closed_with(line, j + 1, e, B_DQUOTE) { .Quoted } else { .Unknown } })
+            parts.append_move(move inner)
+            continue(e, false)
+        }
+        if c == B_DOLLAR {
+            continue(scan_dollar(line, j, mut parts), literal)
+        }
+        if c == B_BTICK {
+            let e = escaped_end(line, j + 1, B_BTICK)
+            parts.push(Span { start: j, end: e, kind: if closed_with(line, j + 1, e, B_BTICK) { .Subst } else { .Unknown } })
+            continue(e, false)
+        }
+        if c == B_BANG && (j == from || line.byte(j - 1) == B_EQ) {
+            let e = history_end(line, j)
+            if e > j + 1 {
+                parts.push(Span { start: j, end: e, kind: .History })
+                continue(e, false)
+            }
+            continue(j + 1, literal)
+        }
+        if c == B_STAR || c == B_QUESTION {
+            parts.push(Span { start: j, end: j + 1, kind: .Glob })
+            continue(j + 1, false)
+        }
+        if c == B_LBRACKET {
+            let e = bracket_end(line, j)
+            if e > j + 1 {
+                parts.push(Span { start: j, end: e, kind: .Glob })
+                continue(e, false)
+            }
+            continue(j + 1, literal)
+        }
+        continue(j + 1, literal)
+    }
+}
+
+/// Length of a leading `NAME=`, `NAME+=` or `NAME[...]=` assignment prefix, else 0.
+fn assign_prefix_len(line: str, from: u64) -> u64 {
+    let n = line.len()
+    if from >= n { return 0 }
+    if !is_alpha(line.byte(from)) && line.byte(from) != B_UNDERSCORE { return 0 }
+    let j = from + 1
+    while j < n && is_name(line.byte(j)) { j += 1 }
+    let k = j
+    if k < n && line.byte(k) == B_LBRACKET {
+        let m = k + 1
+        while m < n && line.byte(m) != B_RBRACKET && !is_blank(line.byte(m)) { m += 1 }
+        if m >= n || line.byte(m) != B_RBRACKET { return 0 }
+        j = m + 1
+    }
+    if j < n && line.byte(j) == B_EQ { return j + 1 - from }
+    if j + 1 < n && line.byte(j) == B_PLUS && line.byte(j + 1) == B_EQ { return j + 2 - from }
+    0
+}
+
+/// True when the digits at `from` are a file descriptor number in front of `<` or `>`.
+fn redir_after_digits(line: str, from: u64) -> bool {
+    let n = line.len()
+    let j = from
+    while j < n && is_digit(line.byte(j)) { j += 1 }
+    j < n && (line.byte(j) == B_LT || line.byte(j) == B_GT)
+}
+
+/// Index past a redirection operator that starts at `from` (optional descriptor digits
+/// followed by `<` or `>` and its suffixes).
+fn redir_end(line: str, from: u64) -> u64 {
+    let n = line.len()
+    let j = from
+    while j < n && is_digit(line.byte(j)) { j += 1 }
+    if j >= n { return from + 1 }
+    let c = line.byte(j)
+    j += 1
+    if c == B_GT {
+        if j < n && (line.byte(j) == B_GT || line.byte(j) == B_AMP || line.byte(j) == B_PIPE) { j += 1 }
+        if j < n && line.byte(j) == B_PIPE && line.byte(j - 1) == B_GT { j += 1 }
+        return j
+    }
+    if j < n && (line.byte(j) == B_LT || line.byte(j) == B_AMP || line.byte(j) == B_GT) { j += 1 }
+    if j < n && line.byte(j) == B_LT && line.byte(j - 1) == B_LT { j += 1 }
+    if j < n && line.byte(j) == B_MINUS && line.byte(j - 1) == B_LT { j += 1 }
+    j
+}
+
+/// Index past a `&1` / `&-` redirection target that starts at `from`.
+fn redir_target_end(line: str, from: u64) -> u64 {
+    let n = line.len()
+    if from + 1 < n && line.byte(from + 1) == B_MINUS { return from + 2 }
+    let j = from + 1
+    while j < n && is_digit(line.byte(j)) { j += 1 }
+    j
+}
+
+fn is_closing_reserved(w: str) -> bool {
+    match w {
+        "then" | "else" | "elif" | "do" | "fi" | "done" | "esac" | "end" => true,
+        _ => false,
+    }
+}
+
+fn is_opening_reserved(w: str) -> bool {
+    match w {
+        "if" | "while" | "until" | "for" | "select" | "case" | "foreach" | "repeat" | "function" | "!" | "{" | "}" => true,
+        _ => false,
+    }
+}
+
+fn is_precommand(w: str) -> bool {
+    match w {
+        "command" | "builtin" | "exec" | "noglob" | "nocorrect" | "time" | "coproc" => true,
+        _ => false,
+    }
+}
+
+fn is_builtin(w: str) -> bool {
+    match w {
+        "." | ":" | "[" | "alias" | "autoload" | "bg" | "bindkey" | "break" | "builtin" | "bye" | "cap" | "cd" | "chdir" | "chmod" | "chown" | "clone" | "comparguments" | "compcall" | "compctl" | "compdescribe" | "compfiles" | "compgroups" | "compquote" | "comptags" | "comptry" | "compvalues" | "continue" | "declare" | "dirs" | "disable" | "disown" | "echo" | "echotc" | "echoti" | "emulate" | "enable" | "eval" | "exec" | "exit" | "export" | "false" | "fc" | "fg" | "float" | "functions" | "getcap" | "getln" | "getopts" | "hash" | "history" | "integer" | "jobs" | "kill" | "let" | "limit" | "ln" | "local" | "log" | "logout" | "mkdir" | "mv" | "noglob" | "popd" | "print" | "printf" | "pushd" | "pwd" | "r" | "read" | "readonly" | "rehash" | "return" | "rm" | "rmdir" | "sched" | "set" | "setcap" | "setopt" | "shift" | "source" | "stat" | "strftime" | "suspend" | "sync" | "sysopen" | "sysread" | "sysseek" | "syswrite" | "test" | "times" | "trap" | "true" | "ttyctl" | "type" | "typeset" | "ulimit" | "umask" | "unalias" | "unfunction" | "unhash" | "unlimit" | "unset" | "unsetopt" | "vared" | "wait" | "whence" | "where" | "which" | "zcompile" | "zformat" | "zle" | "zmodload" | "zparseopts" | "zprof" | "zpty" | "zregexparse" | "zselect" | "zsocket" | "zstat" | "zstyle" | "ztcp" | "zsh" => true,
+        _ => false,
+    }
+}
+
+fn is_alias(aliases: [str], w: str) -> bool {
+    for a in aliases {
+        if a == w { return true }
+    }
+    false
+}
+
+/// True for argument words worth a file-system lookup.
+fn is_path_candidate(w: str) -> bool {
+    !w.is_empty() && w.len() <= 4096 && !w.starts_with("-") && !w.contains("=")
+}
+
+/// Splits a command line into highlight spans. `aliases` names the shell's aliases.
+///
+/// Words that may name files come back as `Word` and `CommandPath`; `resolve_paths` settles
+/// them against the file system.
+pub fn lex(line: str, aliases: [str]) -> Vec<Span> {
+    let n = line.len()
+    let spans: Vec<Span> = []
+    loop (i: u64 = 0, cmd_pos: bool = true, after_redir: bool = false, pending: u8 = 0, cond: bool = false) {
+        if i >= n {
+            break spans
+        }
+        let c = line.byte(i)
+
+        if is_space(c) {
+            continue(i + 1, cmd_pos, false, pending, cond)
+        }
+        if c == B_NL {
+            continue(i + 1, true, false, 0, cond)
+        }
+        if c == B_HASH {
+            spans.push(Span { start: i, end: n, kind: .Comment })
+            break spans
+        }
+        // Inside [[ ... ]] every operator is just punctuation.
+        if cond && is_meta(c) {
+            continue(i + 1, false, false, 0, cond)
+        }
+        if c == B_SEMI {
+            let e = if i + 1 < n && line.byte(i + 1) == B_SEMI { i + 2 } else { i + 1 }
+            continue(e, true, false, 0, cond)
+        }
+        if c == B_PIPE {
+            let e = if i + 1 < n && line.byte(i + 1) == B_AMP { i + 2 } else { i + 1 }
+            continue(e, true, false, 0, cond)
+        }
+        if c == B_AMP {
+            if after_redir && i + 1 < n && (is_digit(line.byte(i + 1)) || line.byte(i + 1) == B_MINUS) {
+                let e = redir_target_end(line, i)
+                spans.push(Span { start: i, end: e, kind: .Redir })
+                continue(e, cmd_pos, false, pending, cond)
+            }
+            if i + 1 < n && line.byte(i + 1) == B_AMP {
+                continue(i + 2, true, false, 0, cond)
+            }
+            if i + 1 < n && line.byte(i + 1) == B_GT {
+                let e = i + 2
+                if e < n && line.byte(e) == B_GT { e += 1 }
+                if e < n && line.byte(e) == B_PIPE { e += 1 }
+                spans.push(Span { start: i, end: e, kind: .Redir })
+                continue(e, cmd_pos, true, pending, cond)
+            }
+            let e = if i + 1 < n && (line.byte(i + 1) == B_BANG || line.byte(i + 1) == B_PIPE) { i + 2 } else { i + 1 }
+            continue(e, true, false, 0, cond)
+        }
+        if c == B_LT || c == B_GT || (is_digit(c) && redir_after_digits(line, i)) {
+            let e = redir_end(line, i)
+            spans.push(Span { start: i, end: e, kind: .Redir })
+            continue(e, cmd_pos, true, pending, cond)
+        }
+        if c == B_LPAREN {
+            continue(i + 1, true, false, 0, cond)
+        }
+        if c == B_RPAREN {
+            continue(i + 1, false, false, 0, cond)
+        }
+
+        // An assignment keeps the command position: FOO=1 BAR=2 cmd
+        if cmd_pos && !after_redir && !cond && assign_prefix_len(line, i) > 0 {
+            let alen = assign_prefix_len(line, i)
+            spans.push(Span { start: i, end: i + alen, kind: .Assign })
+            let (end, _) = scan_word(line, i + alen, mut spans)
+            continue(end, true, false, 0, cond)
+        }
+
+        let (end, literal) = scan_word(line, i, mut spans)
+        let w = line[i..end]
+
+        if after_redir {
+            // The target of a redirection is never a command or an option.
+            if literal && is_path_candidate(w) {
+                spans.push(Span { start: i, end, kind: .Word })
+            }
+            continue(end, cmd_pos, false, pending, cond)
+        }
+        if cond {
+            if literal && w == "]]" {
+                spans.push(Span { start: i, end, kind: .Reserved })
+                continue(end, false, false, 0, false)
+            }
+            if literal && is_path_candidate(w) {
+                spans.push(Span { start: i, end, kind: .Word })
+            }
+            continue(end, false, false, 0, cond)
+        }
+        if literal && is_closing_reserved(w) {
+            spans.push(Span { start: i, end, kind: .Reserved })
+            continue(end, w != "fi" && w != "done" && w != "esac" && w != "end", false, 0, cond)
+        }
+        if pending > 0 {
+            continue(end, cmd_pos, false, pending - 1, cond)
+        }
+        if !literal {
+            continue(end, false, false, 0, cond)
+        }
+        if cmd_pos {
+            if w == "[[" {
+                spans.push(Span { start: i, end, kind: .Reserved })
+                continue(end, false, false, 0, true)
+            }
+            if is_opening_reserved(w) {
+                spans.push(Span { start: i, end, kind: .Reserved })
+                if w == "repeat" { continue(end, true, false, 1, cond) }
+                if w == "function" { continue(end, true, false, 1, cond) }
+                continue(end, w == "if" || w == "while" || w == "until" || w == "!" || w == "{", false, 0, cond)
+            }
+            if is_precommand(w) {
+                spans.push(Span { start: i, end, kind: .Precommand })
+                continue(end, true, false, 0, cond)
+            }
+            if is_alias(aliases, w) {
+                spans.push(Span { start: i, end, kind: .Alias })
+                continue(end, false, false, 0, cond)
+            }
+            if is_builtin(w) {
+                spans.push(Span { start: i, end, kind: .Builtin })
+                continue(end, false, false, 0, cond)
+            }
+            if w.contains("/") {
+                spans.push(Span { start: i, end, kind: .CommandPath })
+                continue(end, false, false, 0, cond)
+            }
+            spans.push(Span { start: i, end, kind: .Command })
+            continue(end, false, false, 0, cond)
+        }
+        if w.len() > 1 && w.starts_with("-") {
+            spans.push(Span { start: i, end, kind: if w.starts_with("--") { .LongOption } else { .Option } })
+            continue(end, false, false, 0, cond)
+        }
+        if is_path_candidate(w) {
+            spans.push(Span { start: i, end, kind: .Word })
+        }
+        continue(end, false, false, 0, cond)
+    }
+}
+
+/// Settles the spans that depend on the file system: a `Word` becomes `Path` when the file
+/// exists and disappears otherwise; a `CommandPath` becomes `Path` or `Unknown`.
+@inline
+pub fn resolve_paths(line: str, spans: Vec<Span>, exists: |str| -> bool) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for s in spans {
+        if s.kind == .Word || s.kind == .CommandPath {
+            let found = exists(line[s.start..s.end].clone())
+            if s.kind == .CommandPath {
+                out.push(Span { start: s.start, end: s.end, kind: if found { .Path } else { .Unknown } })
+            } else if found {
+                out.push(Span { start: s.start, end: s.end, kind: .Path })
+            }
+        } else {
+            out.push(s)
+        }
+    }
+    out
+}

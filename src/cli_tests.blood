@@ -1,0 +1,28 @@
+namespace bloodline
+
+test "options and text" {
+    let a = parse_args(["--stdin", "--histfile", "/tmp/h", "--", "git status"])
+    assert a.has("stdin")
+    assert (a.value("histfile") ?? "") == "/tmp/h"
+    assert a.rest.len() == 1
+    assert a.text() == "git status"
+}
+
+test "values, short flags and bare dashes" {
+    let a = parse_args(["--name=value", "-abc", "x", "-"])
+    assert (a.value("name") ?? "") == "value"
+    assert a.has("a") && a.has("b") && a.has("c")
+    assert !a.has("d")
+    assert a.text() == "x -"
+}
+
+test "everything after -- is text" {
+    let a = parse_args(["--", "--stdin", "-x"])
+    assert !a.has("stdin")
+    assert a.text() == "--stdin -x"
+}
+
+test "text is joined with single spaces" {
+    assert parse_args(["--", "git", "commit", "-m", "x"]).text() == "git commit -m x"
+    assert parse_args([]).text() == ""
+}

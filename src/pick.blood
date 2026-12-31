@@ -1,0 +1,214 @@
+namespace bloodline
+
+// The fuzzy history picker: a full-screen list over the shell's history.
+
+const MAX_ROWS: u64 = 1000
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Pick { index: u64 },
+}
+
+pub struct State {
+    /// Every candidate, newest first.
+    pub entries: Vec<str>,
+    /// The candidates that match the query, best first, as indices into `entries`.
+    pub shown: Vec<u64>,
+    pub query: str,
+    /// The highlighted row, as an index into `shown`.
+    pub selected: u64,
+    /// The first visible row, as an index into `shown`.
+    pub offset: u64,
+    /// How many rows the list has to show.
+    pub rows: u64,
+    pub chosen: Option<str>,
+}
+
+/// Re-ranks the entries for the current query.
+fn rerank(mut s: State) {
+    let shown: Vec<u64> = []
+    if s.query.is_empty() {
+        let n = if s.entries.len() < MAX_ROWS { s.entries.len() } else { MAX_ROWS }
+        for i in 0..n {
+            shown.push(i)
+        }
+    } else {
+        let m = fuzzy.Matcher.new(.Smart)
+        for r in m.rank_lines(s.query, s.entries, MAX_ROWS, .Fuzzy) {
+            shown.push(r.index)
+        }
+    }
+    s.shown = shown
+    s.selected = 0
+    s.offset = 0
+}
+
+fn move_selection(mut s: State, delta: i64) {
+    let n = s.shown.len()
+    if n == 0 { return }
+    let last = (n - 1).to_i64()
+    let cur = s.selected.to_i64() + delta
+    s.selected = (if cur < 0 { 0 } else if cur > last { last } else { cur }).to_u64()
+    if s.selected < s.offset { s.offset = s.selected }
+    if s.selected >= s.offset + s.rows { s.offset = s.selected - s.rows + 1 }
+}
+
+fn accept(mut s: State) {
+    if s.selected < s.shown.len() {
+        let idx = s.shown[s.selected]
+        s.chosen = .Some(s.entries[idx].clone())
+    }
+}
+
+/// Appends the UTF-8 encoding of the scalar `c` to `s`.
+fn push_scalar(mut s: str, c: u32) {
+    let b: Vec<u8> = []
+    if c < 0x80u32 {
+        b.push(c.to_u8())
+    } else if c < 0x800u32 {
+        b.push((0xC0u32 | (c >> 6)).to_u8())
+        b.push((0x80u32 | (c & 0x3Fu32)).to_u8())
+    } else if c < 0x10000u32 {
+        b.push((0xE0u32 | (c >> 12)).to_u8())
+        b.push((0x80u32 | ((c >> 6) & 0x3Fu32)).to_u8())
+        b.push((0x80u32 | (c & 0x3Fu32)).to_u8())
+    } else {
+        b.push((0xF0u32 | (c >> 18)).to_u8())
+        b.push((0x80u32 | ((c >> 12) & 0x3Fu32)).to_u8())
+        b.push((0x80u32 | ((c >> 6) & 0x3Fu32)).to_u8())
+        b.push((0x80u32 | (c & 0x3Fu32)).to_u8())
+    }
+    s.push(std.text.from_utf8_slice(b) ?? "")
+}
+
+/// Removes the last character of the query, or its last word.
+fn pop_query(mut s: State, word: bool) {
+    let n = s.query.len()
+    if n == 0 { return }
+    let end = s.query.floor_char_boundary(n - 1)
+    if word {
+        while end > 0 && s.query.byte(end - 1) == 32u8 { end -= 1 }
+        while end > 0 && s.query.byte(end - 1) != 32u8 { end -= 1 }
+    }
+    s.query = s.query[..end].clone()
+}
+
+fn on_event(mut s: State, ev: terminal.Event, raw: [u8]) -> tui.Action {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            let ctrl = (mods & terminal.MOD_CTRL) != 0u8
+            let alt = (mods & terminal.MOD_ALT) != 0u8
+            if code == terminal.KEY_ENTER {
+                accept(mut s)
+                return .Quit
+            }
+            if code == terminal.KEY_ESCAPE || (ctrl && (code == 99u32 || code == 103u32)) { return .Quit }
+            if code == terminal.KEY_UP || (ctrl && code == 112u32) {
+                move_selection(mut s, -1)
+                return .Redraw
+            }
+            if code == terminal.KEY_DOWN || (ctrl && code == 110u32) {
+                move_selection(mut s, 1)
+                return .Redraw
+            }
+            if code == terminal.KEY_PAGE_UP {
+                move_selection(mut s, -s.rows.to_i64())
+                return .Redraw
+            }
+            if code == terminal.KEY_PAGE_DOWN {
+                move_selection(mut s, s.rows.to_i64())
+                return .Redraw
+            }
+            if code == terminal.KEY_BACKSPACE || (ctrl && (code == 104u32 || code == 119u32)) {
+                pop_query(mut s, ctrl && code == 119u32)
+                rerank(mut s)
+                return .Redraw
+            }
+            if ctrl && code == 117u32 {
+                s.query = ""
+                rerank(mut s)
+                return .Redraw
+            }
+            if !ctrl && !alt && code >= 32u32 && code != 127u32 && code < 0xE000u32 {
+                push_scalar(mut s.query, code)
+                rerank(mut s)
+                return .Redraw
+            }
+            .None
+        }
+        .Paste { span } => {
+            let from = span.off.to_u64()
+            let to = (span.off + span.len).to_u64()
+            let text = std.text.from_utf8_lossy(raw[from..to]).replace("\n", " ")
+            s.query.push(text)
+            rerank(mut s)
+            .Redraw
+        }
+        _ => .None,
+    }
+}
+
+fn on(mut s: State, msg: Msg) -> tui.Action {
+    match msg {
+        .Pick { index } => {
+            if index < s.shown.len() {
+                s.selected = index
+                accept(mut s)
+            }
+            .Quit
+        }
+    }
+}
+
+fn draw(mut s: State, mut v: tui.View<Msg>) {
+    let height = v.height()
+    s.rows = if height > 3 { (height - 3).to_u64() } else { 1 }
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+            v.text("> ", .{ bold: true })
+            v.text_untrusted(s.query, .{})
+            v.spacer(.Fill, .Hug)
+            v.text("${s.shown.len()}/${s.entries.len()}", .{ dim: true })
+        }
+        v.divider(.{})
+        v.scroll("list", width: .Fill, height: .Fill, offset_y: s.offset.to_u32(), scrollbar: true) { mut v =>
+            let end = if s.offset + s.rows < s.shown.len() { s.offset + s.rows } else { s.shown.len() }
+            for i in s.offset..end {
+                v.indexed(i) { mut v =>
+                    let text = s.entries[s.shown[i]].replace("\n", " ↵ ")
+                    v.text_untrusted(text, .{ width: .Fill, reverse: i == s.selected })
+                    v.on_click(Msg.Pick { index: i })
+                }
+            }
+        }
+        v.text("enter select · esc cancel · ^N/^P move", .{ dim: true })
+    }
+}
+
+/// Shows the picker over `entries` (newest first) and returns the chosen command, or
+/// `.None` when the user cancelled.
+pub fn pick(move entries: Vec<str>, move query: str) -> Option<str> needs { std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    // Terminal capabilities come from the environment: probing would make every
+    // invocation wait for replies that a shell pipeline or a slow terminal may never send.
+    let config = tui.RunConfig { title: "bloodline history", probes: false }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(16)
+    defer std.sync.Channel.release(inbox)
+    let state = State { entries, query, shown: [], selected: 0, offset: 0, rows: 1, chosen: .None }
+    rerank(mut state)
+    let status = tui.run(
+        mut rt,
+        mut state,
+        config,
+        wake,
+        inbox,
+        { mut s, mut v => draw(mut s, mut v) },
+        { mut s, move msg => on(mut s, msg) },
+        { mut s, ev, raw => on_event(mut s, ev, raw) },
+    )
+    if status != 0 { return .None }
+    state.chosen
+}

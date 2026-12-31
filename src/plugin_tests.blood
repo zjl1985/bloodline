@@ -1,0 +1,209 @@
+namespace bloodline
+
+const SAMPLE: str = r#"shell = "zsh"
+
+# a comment that must survive edits
+[plugins.zsh-autosuggestions]
+github = "zsh-users/zsh-autosuggestions"
+
+[plugins.zsh-completions]
+github = "zsh-users/zsh-completions"
+apply = ["fpath"]
+use = ["src/*.zsh"]
+
+[plugins."my.plugin"]
+git = "git@github.com:owner/repo.git"
+branch = "main"
+profiles = ["work", "laptop"]
+
+[plugins.local-thing]
+local = "~/dotfiles/plugin"
+dir = "zsh"
+"#
+
+const WARNINGS: str = r#"shell = "bash"
+[plugins.a]
+remote = "https://x/y.zsh"
+[plugins.b]
+github = "o/r"
+git = "https://x/y.git"
+[plugins.c]
+github = "o/r"
+hooks = ["x"]
+wat = 1
+bogus = "x"
+[plugins.d]
+github = "../etc"
+[plugins.e]
+github = "o/r"
+tag = "v1"
+branch = "main"
+"#
+
+test "config parsing" {
+    let c = parse_config(SAMPLE)?
+    assert c.shell == "zsh"
+    assert c.plugins.len() == 4
+    assert c.warnings.len() == 0
+    assert c.apply.len() == 1 && c.apply[0] == "source"
+    assert c.match_globs.len() == 7 && c.match_globs[0] == "{{ name }}.plugin.zsh"
+    let a = c.plugins[0]
+    assert a.name == "zsh-autosuggestions"
+    assert a.source == .GitHub { repo: "zsh-users/zsh-autosuggestions" }
+    assert a.proto == "https"
+    let b = c.plugins[1]
+    assert b.apply.len() == 1 && b.apply[0] == "fpath"
+    assert b.use_globs.len() == 1 && b.use_globs[0] == "src/*.zsh"
+    let d = c.plugins[2]
+    assert d.name == "my.plugin"
+    assert d.source == .Git { url: "git@github.com:owner/repo.git" }
+    assert d.branch == "main"
+    assert d.profiles.len() == 2
+    let e = c.plugins[3]
+    assert e.source == .Local { path: "~/dotfiles/plugin" }
+    assert e.dir == "zsh"
+}
+
+test "config warnings" {
+    let c = parse_config(WARNINGS)?
+    assert c.shell == "bash"
+    assert c.plugins.len() == 5
+    assert c.plugins[0].source == .Invalid { reason: "remote sources are not supported" }
+    assert c.plugins[1].source == .Invalid { reason: "more than one source" }
+    assert c.plugins[3].source == .Invalid { reason: "github must be owner/repo" }
+    assert c.warnings.len() == 8
+    assert c.warnings[0].contains("not supported")
+    assert c.warnings[1].contains("remote sources")
+    assert c.warnings[2].contains("more than one source")
+    assert c.warnings[3].contains("hooks")
+    assert c.warnings[4].contains("unexpected type")
+    assert c.warnings[5].contains("unknown field 'bogus'")
+    assert c.warnings[6].contains("owner/repo")
+    assert c.warnings[7].contains("mutually exclusive")
+}
+
+test "profiles" {
+    let c = parse_config(SAMPLE)?
+    assert is_active(c.plugins[0], "")
+    assert is_active(c.plugins[0], "work")
+    assert !is_active(c.plugins[2], "")
+    assert !is_active(c.plugins[2], "home")
+    assert is_active(c.plugins[2], "work")
+    assert is_active(c.plugins[2], "laptop")
+}
+
+test "clone urls" {
+    assert clone_url(.GitHub { repo: "o/r" }, "https") == "https://github.com/o/r.git"
+    assert clone_url(.GitHub { repo: "o/r" }, "ssh") == "git@github.com:o/r.git"
+    assert clone_url(.GitHub { repo: "o/r" }, "git") == "git://github.com/o/r.git"
+    assert clone_url(.Gist { id: "abc" }, "https") == "https://gist.github.com/abc.git"
+    assert clone_url(.Gist { id: "u/abc" }, "ssh") == "git@gist.github.com:u/abc.git"
+    assert clone_url(.Git { url: "https://x/y.git" }, "https") == "https://x/y.git"
+    assert clone_url(.Local { path: "/p" }, "https") == ""
+}
+
+test "repo directories" {
+    assert repo_subdir("https://github.com/zsh-users/zsh-autosuggestions.git") == "repos/github.com/zsh-users/zsh-autosuggestions"
+    assert repo_subdir("git@github.com:owner/repo.git") == "repos/github.com/owner/repo"
+    assert repo_subdir("ssh://git@github.com/owner/repo") == "repos/github.com/owner/repo"
+    assert repo_subdir("git://localhost:9418/repo") == "repos/localhost/9418/repo"
+    assert repo_subdir("file:///tmp/x/repo") == "repos/tmp/x/repo"
+    assert repo_subdir("https://example.com/a/../../b") == "repos/example.com/a/_/_/b"
+}
+
+test "safe subdirectories" {
+    assert dir_is_safe("")
+    assert dir_is_safe("src")
+    assert dir_is_safe("a/b")
+    assert !dir_is_safe("/etc")
+    assert !dir_is_safe("../x")
+    assert !dir_is_safe("a/../../b")
+}
+
+test "tilde expansion" {
+    assert expand_tilde("~/x", "/home/u") == "/home/u/x"
+    assert expand_tilde("~", "/home/u") == "/home/u"
+    assert expand_tilde("/abs", "/home/u") == "/abs"
+    assert expand_tilde("~other/x", "/home/u") == "~other/x"
+    assert expand_tilde("~/x", "") == "~/x"
+}
+
+test "glob matching" {
+    assert glob_match("*.zsh", "a.zsh")
+    assert glob_match("*.zsh", "sub/dir/a.zsh")
+    assert !glob_match("*.zsh", "a.sh")
+    assert glob_match("a?c", "abc")
+    assert !glob_match("a?c", "ac")
+    assert glob_match("[ab]*.txt", "b1.txt")
+    assert !glob_match("[ab]*.txt", "c1.txt")
+    assert glob_match("[!ab]*.txt", "c1.txt")
+    assert glob_match("[a-c]x", "bx")
+    assert !glob_match("[a-c]x", "dx")
+    assert glob_match("src/*.zsh", "src/a.zsh")
+    assert !glob_match("src/*.zsh", "lib/a.zsh")
+    assert glob_match("*", "anything/at/all")
+    assert glob_match("a*b*c", "aXXbYYc")
+    assert !glob_match("a*b*c", "aXXbYY")
+    assert !glob_match("*.sh", "a.zsh")
+    assert glob_match("a\\*b", "a*b")
+    assert !glob_match("a\\*b", "axb")
+    assert glob_match("?", "你")
+    assert glob_match("[", "[")
+}
+
+test "shell quoting" {
+    assert shell_quote("/plain/path") == "'/plain/path'"
+    assert shell_quote("it's") == "'it'\\''s'"
+    assert shell_quote("a b$$c") == "'a b$$c'"
+}
+
+test "plugin script" {
+    let s = plugin_script("/plug", ["a.zsh", "sub/b.zsh"], ["source", "PATH", "path", "fpath", "defer"])
+    assert s.unsupported.len() == 1 && s.unsupported[0] == "defer"
+    assert s.lines.len() == 5
+    assert s.lines[0] == "source '/plug/a.zsh'"
+    assert s.lines[1] == "source '/plug/sub/b.zsh'"
+    assert s.lines[2] == "export PATH=\"/plug:$$PATH\""
+    assert s.lines[3] == "path=( '/plug' $$path )"
+    assert s.lines[4] == "fpath=( '/plug' $$fpath )"
+    let empty = plugin_script("/plug", [], ["fpath"])
+    assert empty.lines.len() == 1 && empty.lines[0] == "fpath=( '/plug' $$fpath )"
+}
+
+test "adding and removing plugins keeps comments" {
+    let fields: Vec<(str, str)> = [("github", r#""o/r""#), ("apply", r#"["fpath"]"#)]
+    let added = try { add_plugin_text(SAMPLE, "new-one", move fields)? } catch { e => { assert false; "" } }
+    assert added.contains("# a comment that must survive edits")
+    assert added.contains("[plugins.zsh-autosuggestions]")
+    let c = parse_config(added)?
+    assert c.plugins.len() == 5
+    assert c.plugins[4].name == "new-one"
+    assert c.plugins[4].source == .GitHub { repo: "o/r" }
+    assert c.plugins[4].apply.len() == 1 && c.plugins[4].apply[0] == "fpath"
+    let removed = try { remove_plugin_text(added, "zsh-completions")? } catch { e => { assert false; "" } }
+    assert removed.contains("# a comment that must survive edits")
+    let d = parse_config(removed)?
+    assert d.plugins.len() == 4
+    assert d.plugins[1].name == "my.plugin"
+}
+
+test "adding to an empty document and a quoted name" {
+    let fields: Vec<(str, str)> = [("git", r#""https://x/y.git""#)]
+    let added = try { add_plugin_text("shell = \"zsh\"\n", "my.plugin", move fields)? } catch { e => { assert false; "" } }
+    let c = parse_config(added)?
+    assert c.plugins.len() == 1
+    assert c.plugins[0].name == "my.plugin"
+    assert c.plugins[0].source == .Git { url: "https://x/y.git" }
+}
+
+test "lock file round trip" {
+    let lock = Lock { plugins: [LockedPlugin { name: "a", kind: "github", url: "https://github.com/o/a.git", commit: "abc", dir: "repos/github.com/o/a" }] }
+    let text = std.json.encode(lock)
+    let back = try { std.json.decode<Lock>(text)? } catch { e => { assert false; Lock {} } }
+    assert back.version == 1
+    assert back.plugins.len() == 1
+    assert back.plugins[0].name == "a"
+    assert back.plugins[0].commit == "abc"
+    assert lock_path("/data", "") == "/data/bloodline.lock"
+    assert lock_path("/data", "work") == "/data/bloodline.work.lock"
+}

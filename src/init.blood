@@ -1,0 +1,188 @@
+namespace bloodline
+
+/// The zsh integration script that `bloodline init zsh` prints.
+pub const ZSH_INIT: str = r#"# bloodline - zsh integration.
+#
+# Add to ~/.zshrc:
+#
+#     eval "$(bloodline init zsh)"
+#     eval "$(bloodline plugin source)"   # optional: loads the plugins from plugins.toml
+#
+# Set any of these to 0 before the eval to leave a feature out:
+#
+#     BLOODLINE_HIGHLIGHT   syntax highlighting while typing
+#     BLOODLINE_SUGGEST     history suggestions after the cursor
+#     BLOODLINE_HISTORY     fuzzy history search on ^R
+#     BLOODLINE_PROMPT      the prompt
+#
+# BLOODLINE_BIN names the binary (default: bloodline).
+
+if [[ -o interactive && -z $_bloodline_loaded ]]; then
+  _bloodline_init() {
+    zmodload zsh/parameter 2>/dev/null
+
+    typeset -g _bloodline_bin=${BLOODLINE_BIN:-bloodline}
+    typeset -g _bloodline_buffer=''
+    typeset -g _bloodline_suggestion=''
+    typeset -g _bloodline_cmd_start=''
+    typeset -gi _bloodline_fresh=1
+    typeset -gi _bloodline_shown=0
+    typeset -gi _bloodline_suggest_tail=${BLOODLINE_SUGGEST_TAIL:-100}
+    typeset -gi _bloodline_history_tail=${BLOODLINE_HISTORY_TAIL:-2000}
+
+    if ! command -v "$_bloodline_bin" >/dev/null 2>&1; then
+      print -u2 "bloodline: '$_bloodline_bin' is not on PATH; the integration is off"
+      return 1
+    fi
+    autoload -Uz is-at-least
+    if ! is-at-least 5.3; then
+      print -u2 "bloodline: zsh 5.3 or newer is needed; the integration is off"
+      return 1
+    fi
+
+    _bloodline_on() { [[ ${(P)1} != 0 ]] }
+
+    # The last $1 history entries, newest first, each NUL-terminated.
+    _bloodline_recent() {
+      local -i i n=$1
+      for (( i = HISTCMD - 1; i >= 1 && i >= HISTCMD - n; i-- )); do
+        print -rN -- "${history[$i]}"
+      done
+    }
+
+    _bloodline_line_init() {
+      _bloodline_fresh=1
+      _bloodline_shown=0
+      POSTDISPLAY=''
+    }
+
+    _bloodline_redraw() {
+      if (( _bloodline_fresh )) || [[ $BUFFER != "$_bloodline_buffer" ]]; then
+        _bloodline_fresh=0
+        _bloodline_shown=0
+        _bloodline_buffer=$BUFFER
+        _bloodline_suggestion=''
+        region_highlight=()
+        if [[ -n $BUFFER ]]; then
+          if _bloodline_on BLOODLINE_HIGHLIGHT; then
+            local specs
+            specs=$(command "$_bloodline_bin" highlight --aliases "${(j.:.)${(k)aliases}}" -- "$BUFFER" 2>/dev/null)
+            [[ -n $specs ]] && region_highlight=("${(@f)specs}")
+          fi
+          if _bloodline_on BLOODLINE_SUGGEST; then
+            _bloodline_suggestion=$(_bloodline_recent $_bloodline_suggest_tail | command "$_bloodline_bin" suggest --stdin --histfile "$HISTFILE" -- "$BUFFER" 2>/dev/null)
+          fi
+        fi
+      fi
+      if [[ -n $_bloodline_suggestion && $CURSOR -eq $#BUFFER ]]; then
+        POSTDISPLAY=$_bloodline_suggestion
+        if (( ! _bloodline_shown )); then
+          _bloodline_shown=1
+          region_highlight+=("$#BUFFER $(( $#BUFFER + $#_bloodline_suggestion )) fg=8")
+        fi
+      else
+        POSTDISPLAY=''
+        _bloodline_shown=0
+      fi
+    }
+    zle -N zle-line-init _bloodline_line_init
+    zle -N zle-line-pre-redraw _bloodline_redraw
+
+    if _bloodline_on BLOODLINE_SUGGEST; then
+      _bloodline_accept() {
+        if [[ -n $POSTDISPLAY ]]; then
+          BUFFER="$BUFFER$POSTDISPLAY"
+          POSTDISPLAY=''
+          CURSOR=$#BUFFER
+          zle redisplay
+        else
+          zle forward-char
+        fi
+      }
+      _bloodline_accept_word() {
+        if [[ -z $POSTDISPLAY ]]; then
+          zle forward-word
+          return
+        fi
+        local ws=${POSTDISPLAY%%[^[:space:]]*}
+        local rest=${POSTDISPLAY#$ws}
+        local word=${rest%%[[:space:]]*}
+        BUFFER="$BUFFER$ws$word"
+        POSTDISPLAY=${rest#$word}
+        CURSOR=$#BUFFER
+        zle redisplay
+      }
+      zle -N bloodline-accept _bloodline_accept
+      zle -N bloodline-accept-word _bloodline_accept_word
+      bindkey '^[[C' bloodline-accept
+      bindkey '^F' bloodline-accept
+      bindkey '^[[1;5C' bloodline-accept-word
+      bindkey '^[[1;3C' bloodline-accept-word
+      bindkey '^[f' bloodline-accept-word
+    fi
+
+    if _bloodline_on BLOODLINE_HISTORY; then
+      _bloodline_history() {
+        zle -I
+        # The entries go through a file so that the picker keeps the terminal on its
+        # standard input and output.
+        local entries=$(mktemp "${TMPDIR:-/tmp}/bloodline.XXXXXX")
+        local picked=$(mktemp "${TMPDIR:-/tmp}/bloodline.XXXXXX")
+        _bloodline_recent $_bloodline_history_tail > "$entries"
+        # A command started from a widget does not get the terminal on its standard
+        # input, so hand it the controlling terminal for both input and output.
+        command "$_bloodline_bin" history --entries "$entries" --histfile "$HISTFILE" --query "$BUFFER" --out-fd 3 <> /dev/tty 1>&0 3> "$picked"
+        local -i rc=$?
+        local selected=$(<"$picked")
+        rm -f -- "$entries" "$picked"
+        [[ $zle_bracketed_paste == 1 ]] && print -n '\e[?2004h'
+        zle reset-prompt 2>/dev/null
+        if (( rc == 0 )) && [[ -n $selected ]]; then
+          BUFFER=$selected
+          CURSOR=$#BUFFER
+        fi
+        zle redisplay
+      }
+      zle -N bloodline-history _bloodline_history
+      bindkey '^R' bloodline-history
+    fi
+
+    if _bloodline_on BLOODLINE_PROMPT; then
+      if zmodload zsh/datetime 2>/dev/null && zmodload zsh/mathfunc 2>/dev/null; then
+        typeset -gi _bloodline_hires=1
+      else
+        typeset -gi _bloodline_hires=0
+      fi
+      _bloodline_preexec() { _bloodline_cmd_start=$(( _bloodline_hires ? EPOCHREALTIME : SECONDS )) }
+      _bloodline_precmd() {
+        local -i rc=$?
+        local -i ms=0
+        if [[ -n $_bloodline_cmd_start ]]; then
+          if (( _bloodline_hires )); then
+            ms=$(( int((EPOCHREALTIME - _bloodline_cmd_start) * 1000) ))
+          else
+            ms=$(( (SECONDS - _bloodline_cmd_start) * 1000 ))
+          fi
+        fi
+        _bloodline_cmd_start=''
+        local left
+        left=$(command "$_bloodline_bin" prompt left --status $rc --duration-ms $ms --cwd "$PWD" 2>/dev/null)
+        if [[ -n $left ]]; then
+          PROMPT=$left
+        else
+          PROMPT='%1~ %# '
+        fi
+        RPROMPT=$(command "$_bloodline_bin" prompt right --duration-ms $ms 2>/dev/null)
+      }
+      autoload -Uz add-zsh-hook
+      add-zsh-hook preexec _bloodline_preexec
+      add-zsh-hook precmd _bloodline_precmd
+    fi
+
+    typeset -g _bloodline_loaded=1
+  }
+
+  _bloodline_init
+  unfunction _bloodline_init
+fi
+"#

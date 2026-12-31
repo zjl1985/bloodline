@@ -1,0 +1,679 @@
+namespace bloodline
+
+// The plugin manager: a sheldon-compatible `plugins.toml`, git-backed plugin sources, a
+// lock file, and the zsh script that loads the plugins.
+
+const DEFAULT_MATCH: str = "{{ name }}.plugin.zsh\n{{ name }}.zsh\n{{ name }}.sh\n{{ name }}.zsh-theme\n*.plugin.zsh\n*.zsh\n*.sh"
+const GIT_OP_TIMEOUT_NS: u64 = 120000000000u64
+
+/// Where a plugin comes from. `Invalid` covers sources bloodline does not support.
+@derive(Eq, Show)
+pub enum Source {
+    GitHub { repo: str },
+    Gist { id: str },
+    Git { url: str },
+    Local { path: str },
+    Invalid { reason: str },
+}
+
+@derive(Eq, Show)
+pub struct Plugin {
+    pub name: str,
+    pub source: Source,
+    pub proto: str = "https",
+    pub rev: str = "",
+    pub tag: str = "",
+    pub branch: str = "",
+    pub dir: str = "",
+    pub use_globs: Vec<str> = [],
+    pub apply: Vec<str> = [],
+    pub profiles: Vec<str> = [],
+}
+
+pub struct Config {
+    pub shell: str = "zsh",
+    pub match_globs: Vec<str> = [],
+    pub apply: Vec<str> = [],
+    pub plugins: Vec<Plugin> = [],
+    pub warnings: Vec<str> = [],
+}
+
+/// One plugin as recorded in the lock file.
+@derive(std.Json)
+pub struct LockedPlugin {
+    pub name: str,
+    pub kind: str,
+    pub url: str,
+    pub commit: str,
+    pub dir: str,
+}
+
+@derive(std.Json)
+pub struct Lock {
+    pub version: u64 = 1,
+    pub plugins: Vec<LockedPlugin> = [],
+}
+
+fn string_list(move items: Vec<toml.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for it in move items {
+        if it is .Str { v } { out.push(v.clone()) }
+    }
+    out
+}
+
+/// Whether `id` is a `owner/repo` (or `user/hash`) pair of plain path segments.
+fn valid_repo_id(id: str, segments: u64) -> bool {
+    let parts = id.split("/")
+    if parts.len() != segments { return false }
+    for p in parts {
+        if p.is_empty() || p == "." || p == ".." { return false }
+        for i in 0..p.len() {
+            let c = p.byte(i)
+            if !(is_alpha(c) || is_digit(c) || c == 45u8 || c == 46u8 || c == 95u8) { return false }
+        }
+    }
+    true
+}
+
+fn parse_plugin(name: str, move fields: Vec<toml.Entry>, mut warnings: Vec<str>) -> Plugin {
+    let p = Plugin { name: name.clone(), source: .Invalid { reason: "no source" } }
+    let found: u64 = 0
+    let remote = false
+    for f in move fields {
+        let key = f.key
+        match move f.value {
+            .Str { v } => {
+                match key {
+                    "github" => {
+                        p.source = .GitHub { repo: v }
+                        found += 1
+                    }
+                    "gist" => {
+                        p.source = .Gist { id: v }
+                        found += 1
+                    }
+                    "git" => {
+                        p.source = .Git { url: v }
+                        found += 1
+                    }
+                    "local" => {
+                        p.source = .Local { path: v }
+                        found += 1
+                    }
+                    "remote" => {
+                        remote = true
+                        found += 1
+                    }
+                    "proto" => p.proto = v,
+                    "rev" => p.rev = v,
+                    "tag" => p.tag = v,
+                    "branch" => p.branch = v,
+                    "dir" => p.dir = v,
+                    "hooks" => warnings.push("plugin '$name': hooks are not supported"),
+                    _ => warnings.push("plugin '$name': unknown field '$key'"),
+                }
+            }
+            .Array { items } => {
+                match key {
+                    "use" => p.use_globs = string_list(move items),
+                    "apply" => p.apply = string_list(move items),
+                    "profiles" => p.profiles = string_list(move items),
+                    "hooks" => warnings.push("plugin '$name': hooks are not supported"),
+                    _ => warnings.push("plugin '$name': unknown field '$key'"),
+                }
+            }
+            _ => warnings.push("plugin '$name': field '$key' has an unexpected type"),
+        }
+    }
+    if found > 1 {
+        p.source = .Invalid { reason: "more than one source" }
+    } else if found == 0 {
+        p.source = .Invalid { reason: "no source" }
+    } else if remote {
+        p.source = .Invalid { reason: "remote sources are not supported" }
+    } else if p.source is .GitHub { repo } && !valid_repo_id(repo, 2) {
+        p.source = .Invalid { reason: "github must be owner/repo" }
+    } else if p.source is .Gist { id } && !valid_repo_id(id, 1) && !valid_repo_id(id, 2) {
+        p.source = .Invalid { reason: "gist must be a hash or user/hash" }
+    } else if !p.rev.is_empty() && (!p.tag.is_empty() || !p.branch.is_empty()) {
+        warnings.push("plugin '$name': rev, tag and branch are mutually exclusive")
+    } else if !p.tag.is_empty() && !p.branch.is_empty() {
+        warnings.push("plugin '$name': rev, tag and branch are mutually exclusive")
+    }
+    if p.source is .Invalid { reason } {
+        warnings.push("plugin '$name': $reason")
+    }
+    p
+}
+
+/// Reads a `plugins.toml`. Fields bloodline does not support are reported in `warnings`.
+pub fn parse_config(text: str) -> Config fails { toml.Error } {
+    let doc = toml.parse(text)?
+    let c = Config {}
+    c.shell = doc.get_str("shell") ?? "zsh"
+    let match_opt = doc.get_array("match")
+    match move match_opt {
+        .Some(items) => c.match_globs = string_list(move items),
+        .None => c.match_globs = DEFAULT_MATCH.split("\n"),
+    }
+    let apply_opt = doc.get_array("apply")
+    match move apply_opt {
+        .Some(items) => c.apply = string_list(move items),
+        .None => c.apply = ["source"],
+    }
+    if c.shell != "zsh" {
+        c.warnings.push("shell = '${c.shell}' is not supported; treating it as zsh")
+    }
+    if doc.get_table("plugins") is .Some(table) {
+        match move table {
+            .Table { entries } => {
+                for e in move entries {
+                    let name = e.key
+                    match move e.value {
+                        .Table { entries: fields } => c.plugins.push(parse_plugin(name, move fields, mut c.warnings)),
+                        _ => c.warnings.push("plugin '$name': expected a table"),
+                    }
+                }
+            }
+            _ => c.warnings.push("[plugins] is not a table"),
+        }
+    }
+    c
+}
+
+/// Whether a plugin is loaded under `profile`: a plugin without profiles always is.
+pub fn is_active(p: Plugin, profile: str) -> bool {
+    if p.profiles.is_empty() { return true }
+    for pr in p.profiles {
+        if pr == profile { return true }
+    }
+    false
+}
+
+pub fn source_kind(s: Source) -> str {
+    match s {
+        .GitHub { .. } => "github",
+        .Gist { .. } => "gist",
+        .Git { .. } => "git",
+        .Local { .. } => "local",
+        .Invalid { .. } => "invalid",
+    }
+}
+
+/// The source as `kind:detail`.
+pub fn describe(s: Source) -> str {
+    let d = ""
+    d.push(source_kind(s))
+    d.push(":")
+    match s {
+        .GitHub { repo } => d.push(repo),
+        .Gist { id } => d.push(id),
+        .Git { url } => d.push(url),
+        .Local { path } => d.push(path),
+        .Invalid { reason } => d.push(reason),
+    }
+    d
+}
+
+/// The URL a git-backed source is cloned from.
+pub fn clone_url(s: Source, proto: str) -> str {
+    match s {
+        .GitHub { repo } => match proto {
+            "ssh" => { let u = "git@github.com:"; u.push(repo); u.push(".git"); u }
+            "git" => { let u = "git://github.com/"; u.push(repo); u.push(".git"); u }
+            _ => { let u = "https://github.com/"; u.push(repo); u.push(".git"); u }
+        },
+        .Gist { id } => match proto {
+            "ssh" => { let u = "git@gist.github.com:"; u.push(id); u.push(".git"); u }
+            "git" => { let u = "git://gist.github.com/"; u.push(id); u.push(".git"); u }
+            _ => { let u = "https://gist.github.com/"; u.push(id); u.push(".git"); u }
+        },
+        .Git { url } => url.clone(),
+        _ => "",
+    }
+}
+
+fn find_byte(s: str, c: u8) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == c { return i }
+        i += 1
+    }
+    s.len()
+}
+
+/// Where a clone of `url` lives under the data directory: `repos/<host>/<path>`.
+pub fn repo_subdir(url: str) -> str {
+    let rest = url.clone()
+    for scheme in ["https://", "http://", "ssh://", "git://", "file://"] {
+        if rest.starts_with(scheme) { rest = rest[scheme.len()..].clone() }
+    }
+    let at = find_byte(rest, 64u8)
+    let slash = find_byte(rest, 47u8)
+    if at < rest.len() && at < slash { rest = rest[at + 1..].clone() }
+    let out = "repos"
+    for p in rest.replace(":", "/").split("/") {
+        let seg = if p.ends_with(".git") && p.len() > 4 { p[..p.len() - 4].clone() } else { p.clone() }
+        if seg.is_empty() || seg == "." { continue }
+        out.push("/")
+        out.push(if seg == ".." { "_" } else { seg })
+    }
+    out
+}
+
+/// Whether `dir` can be used as a subdirectory of a plugin: relative and without `..`.
+pub fn dir_is_safe(dir: str) -> bool {
+    if dir.is_empty() { return true }
+    if dir.starts_with("/") { return false }
+    for seg in dir.split("/") {
+        if seg == ".." { return false }
+    }
+    true
+}
+
+pub fn expand_tilde(path: str, home: str) -> str {
+    if home.is_empty() { return path.clone() }
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { return std.path.join(home, path[2..].clone()) }
+    path.clone()
+}
+
+fn join_dir(base: str, sub: str) -> str {
+    if sub.is_empty() { base.clone() } else { std.path.join(base, sub) }
+}
+
+/// `s` as a single-quoted zsh word.
+pub fn shell_quote(s: str) -> str {
+    let out = "'"
+    out.push(s.replace("'", "'\\''"))
+    out.push("'")
+    out
+}
+
+/// `s` inside double quotes.
+fn double_quote(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$").replace("`", "\\`")
+}
+
+fn char_len(c: u8) -> u64 {
+    if c < 0x80u8 { 1 } else if c < 0xE0u8 { 2 } else if c < 0xF0u8 { 3 } else { 4 }
+}
+
+/// Matches the bracket expression at `pi` against `c`: the index past it and whether it
+/// matched, or `(0, false)` when the expression is not closed.
+fn class_match(p: [u8], pi: u64, c: u8) -> (u64, bool) {
+    let n = p.len()
+    let j = pi + 1
+    let negate = j < n && (p[j] == 33u8 || p[j] == 94u8)
+    let k = if negate { j + 1 } else { j }
+    let i = if k < n && p[k] == 93u8 { k + 1 } else { k }
+    let hit = false
+    while i < n && p[i] != 93u8 {
+        if i + 2 < n && p[i + 1] == 45u8 && p[i + 2] != 93u8 {
+            if c >= p[i] && c <= p[i + 2] { hit = true }
+            i += 3
+        } else {
+            if c == p[i] { hit = true }
+            i += 1
+        }
+    }
+    if i >= n { return (0, false) }
+    (i + 1, hit != negate)
+}
+
+/// Whether the `/`-separated path `text` matches `pat`: `*` spans any run of characters
+/// (including `/`), `?` one character, `[...]` a class and `\x` a literal.
+pub fn glob_match(pat: str, text: str) -> bool {
+    let p = std.bytes.of_str(pat)
+    let t = std.bytes.of_str(text)
+    let pn = p.len()
+    let tn = t.len()
+    let none = pn + 1
+    loop (pi: u64 = 0, ti: u64 = 0, star: u64 = none, mark: u64 = 0) {
+        if ti < tn {
+            if pi < pn && p[pi] == 42u8 {
+                continue(pi + 1, ti, pi, ti)
+            }
+            if pi < pn {
+                let c = t[ti]
+                let pc = p[pi]
+                if pc == 92u8 && pi + 1 < pn {
+                    if p[pi + 1] == c { continue(pi + 2, ti + char_len(c), star, mark) }
+                } else if pc == 63u8 {
+                    continue(pi + 1, ti + char_len(c), star, mark)
+                } else if pc == 91u8 {
+                    let (next, hit) = class_match(p, pi, c)
+                    if next > 0 {
+                        if hit { continue(next, ti + char_len(c), star, mark) }
+                    } else if c == 91u8 {
+                        continue(pi + 1, ti + 1, star, mark)
+                    }
+                } else if pc == c {
+                    continue(pi + 1, ti + char_len(c), star, mark)
+                }
+            }
+            if star != none {
+                continue(star + 1, mark + 1, star, mark + 1)
+            }
+            break false
+        }
+        let j = pi
+        while j < pn && p[j] == 42u8 { j += 1 }
+        break j == pn
+    }
+}
+
+fn exists_path(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.list(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Every file under `root` as a `/`-separated relative path, sorted; `.git` is skipped.
+pub fn list_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let dirs: Vec<str> = [""]
+    let i: u64 = 0
+    while i < dirs.len() {
+        let rel = dirs[i].clone()
+        let entries = try { std.sys.Fs.list(join_dir(root, rel))? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+        for e in entries {
+            if rel.is_empty() && e.name == ".git" { continue }
+            let child = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+            if e.kind == .Dir {
+                dirs.push(child)
+            } else {
+                out.push(child)
+            }
+        }
+        i += 1
+    }
+    out.sort()
+    out
+}
+
+/// The files of a plugin that its `use` patterns select, or, without `use`, the files
+/// matched by the first pattern of `match_globs` that matches anything.
+pub fn plugin_files(p: Plugin, root: str, match_globs: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let all = list_files(root)
+    if !p.use_globs.is_empty() {
+        let out: Vec<str> = []
+        for f in all {
+            for g in p.use_globs {
+                if glob_match(g, f) {
+                    out.push(f.clone())
+                    break
+                }
+            }
+        }
+        return out
+    }
+    for g in match_globs {
+        let pat = g.replace("{{ name }}", p.name)
+        let hits: Vec<str> = []
+        for f in all {
+            if glob_match(pat, f) { hits.push(f.clone()) }
+        }
+        if !hits.is_empty() { return hits }
+    }
+    []
+}
+
+pub struct Script {
+    pub lines: Vec<str> = [],
+    pub unsupported: Vec<str> = [],
+}
+
+/// Appends the lines of one template to `s`.
+fn apply_template(mut s: Script, t: str, root: str, files: [str]) {
+    match t {
+        "source" => {
+            for f in files {
+                let path = shell_quote(std.path.join(root, f))
+                s.lines.push("source $path")
+            }
+        }
+        "PATH" => {
+            let line = "export PATH="
+            line.push("\"")
+            line.push(double_quote(root))
+            line.push(":")
+            line.push("$$PATH")
+            line.push("\"")
+            s.lines.push(line)
+        }
+        "path" => {
+            let line = "path=( "
+            line.push(shell_quote(root))
+            line.push(" $$path )")
+            s.lines.push(line)
+        }
+        "fpath" => {
+            let line = "fpath=( "
+            line.push(shell_quote(root))
+            line.push(" $$fpath )")
+            s.lines.push(line)
+        }
+        _ => s.unsupported.push(t.clone()),
+    }
+}
+
+/// The zsh lines that apply a plugin whose files are `files` under `root`, one template
+/// of `apply` after the other.
+pub fn plugin_script(root: str, files: [str], apply: [str]) -> Script {
+    let s = Script {}
+    for t in apply {
+        apply_template(mut s, t, root, files)
+    }
+    s
+}
+
+/// The path of `plugins.<name>` in a TOML document, quoting the name when it has to be.
+fn plugin_key_path(name: str) -> str {
+    let p = "plugins."
+    p.push(if toml.is_valid_bare_key(name) { name.clone() } else { toml.format_toml_string(name) })
+    p
+}
+
+/// `text` with a new `[plugins.<name>]` table holding `fields` (key, raw TOML value).
+pub fn add_plugin_text(text: str, name: str, move fields: Vec<(str, str)>) -> str fails { toml.EditError } {
+    let base = plugin_key_path(name)
+    let out = text.clone()
+    for f in move fields {
+        let path = base.clone()
+        path.push(".")
+        path.push(f.0)
+        out = toml.set_value(out, path, f.1)?
+    }
+    out
+}
+
+/// `text` without the `[plugins.<name>]` table.
+pub fn remove_plugin_text(text: str, name: str) -> str fails { toml.EditError } {
+    toml.delete_path(text, plugin_key_path(name))?
+}
+
+pub struct Run {
+    pub ok: bool = false,
+    pub out: str = "",
+    pub err: str = "",
+}
+
+/// Runs `git` with `args` in `cwd` and waits for it.
+pub fn git(cwd: str, args: [str]) -> Run needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd) }
+    std.sys.timeout(mut cmd, GIT_OP_TIMEOUT_NS)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => { return Run { ok: false, err: "cannot run git: ${kind.message()}" } }
+    }
+    let ok = match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    Run { ok: ok && !out.timed_out, out: std.text.from_utf8_lossy(out.stdout).trim().clone(), err: std.text.from_utf8_lossy(out.stderr).trim().clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Lock, Update, Reinstall }
+
+pub struct Installed {
+    pub root: str = "",
+    pub url: str = "",
+    pub commit: str = "",
+    pub status: str = "",
+    pub error: str = "",
+}
+
+/// The checkout a plugin needs: its branch, else its tag, else its revision.
+fn wanted_ref(p: Plugin) -> str {
+    if !p.branch.is_empty() { return p.branch.clone() }
+    if !p.tag.is_empty() { return p.tag.clone() }
+    p.rev.clone()
+}
+
+fn checkout(dir: str, ref: str) -> Run needs { std.sys.Process } {
+    git(dir, ["checkout", "--quiet", "--force", ref.clone()])
+}
+
+/// Makes sure plugin `p` is present under the data directory and reports where it is.
+pub fn install(p: Plugin, data: str, home: str, mode: Mode) -> Installed needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let r = Installed {}
+    if !dir_is_safe(p.dir) {
+        r.error = "dir must be a relative path without '..'"
+        return r
+    }
+    match p.source {
+        .Local { path } => {
+            r.root = join_dir(expand_tilde(path, home), p.dir)
+            r.status = "checked"
+            if !is_dir(r.root) { r.error = "directory not found: ${r.root}" }
+            return r
+        }
+        .Invalid { reason } => {
+            r.error = reason.clone()
+            return r
+        }
+        _ => {}
+    }
+    let url = clone_url(p.source, p.proto)
+    r.url = url.clone()
+    let dir = std.path.join(data, repo_subdir(url))
+    let installed = is_dir(std.path.join(dir, ".git"))
+    if mode == .Reinstall && exists_path(dir) {
+        std.sys.Fs.remove_tree(dir)?
+        installed = false
+    }
+    if installed {
+        let remote = git(dir, ["remote", "get-url", "origin"])
+        if remote.ok && remote.out != url {
+            // the configured source changed: start over
+            std.sys.Fs.remove_tree(dir)?
+            installed = false
+            r.status = "recloned"
+        }
+    }
+    if !installed {
+        if exists_path(dir) {
+            std.sys.Fs.remove_tree(dir)?
+        }
+        std.sys.Fs.make_dir_all(data)?
+        let args: Vec<str> = ["clone", "--quiet"]
+        if !p.branch.is_empty() || !p.tag.is_empty() {
+            args.push("--branch")
+            args.push(wanted_ref(p))
+        }
+        args.push(url)
+        args.push(dir.clone())
+        let c = git(data, args)
+        if !c.ok {
+            r.error = c.err
+            return r
+        }
+        if r.status.is_empty() { r.status = "cloned" }
+        if !p.branch.is_empty() || !p.tag.is_empty() {
+            // the clone already sits on the wanted branch or tag
+        } else if !p.rev.is_empty() {
+            let co = checkout(dir, p.rev)
+            if !co.ok {
+                let f = git(dir, ["fetch", "--quiet", "origin", p.rev.clone()])
+                if f.ok { co = checkout(dir, p.rev) }
+            }
+            if !co.ok {
+                r.error = "cannot check out '${p.rev}': ${co.err}"
+                return r
+            }
+        }
+    } else if mode == .Update {
+        let before = git(dir, ["rev-parse", "HEAD"]).out
+        let f = git(dir, ["fetch", "--quiet", "--tags", "--prune", "origin"])
+        if !f.ok {
+            r.error = f.err
+            return r
+        }
+        let done = Run { ok: true }
+        if !p.branch.is_empty() {
+            let origin_ref = "origin/"
+            origin_ref.push(p.branch)
+            let args: Vec<str> = ["checkout", "--quiet", "--force", "-B"]
+            args.push(p.branch.clone())
+            args.push(origin_ref)
+            done = git(dir, args)
+            if !done.ok { done = checkout(dir, p.branch) }
+        } else if !p.tag.is_empty() {
+            done = checkout(dir, p.tag)
+        } else if !p.rev.is_empty() {
+            done = checkout(dir, p.rev)
+        } else {
+            done = git(dir, ["reset", "--quiet", "--hard", "@{upstream}"])
+            if !done.ok { done = git(dir, ["reset", "--quiet", "--hard", "origin/HEAD"]) }
+        }
+        if !done.ok {
+            r.error = done.err
+            return r
+        }
+        let after = git(dir, ["rev-parse", "HEAD"]).out
+        r.status = if after != before { "updated" } else { "checked" }
+    } else {
+        r.status = "checked"
+    }
+    let head = git(dir, ["rev-parse", "HEAD"])
+    if !head.ok {
+        r.error = head.err
+        return r
+    }
+    r.commit = head.out
+    r.root = join_dir(dir, p.dir)
+    if !is_dir(r.root) { r.error = "directory not found: ${r.root}" }
+    r
+}
+
+/// The directory a plugin's files live in, whether or not it is installed.
+pub fn plugin_root(p: Plugin, data: str, home: str) -> str {
+    match p.source {
+        .Local { path } => join_dir(expand_tilde(path, home), p.dir),
+        .Invalid { .. } => "",
+        _ => join_dir(std.path.join(data, repo_subdir(clone_url(p.source, p.proto))), p.dir),
+    }
+}
+
+pub fn lock_path(data: str, profile: str) -> str {
+    let name = if profile.is_empty() { "bloodline.lock" } else { "bloodline.$profile.lock" }
+    std.path.join(data, name)
+}
+
+/// Where the plugin manager keeps its files, and which profile is active.
+pub struct Paths {
+    pub config: str,
+    pub data: str,
+    pub home: str,
+    pub profile: str,
+}

@@ -1,0 +1,217 @@
+namespace bloodline
+
+// Reading zsh history: both file formats, zsh's metafied bytes, and a backward scan that
+// finds the most recent entry starting with a prefix.
+
+const META: u8 = 0x83u8
+const B_NUL: u8 = 0u8
+const B_COLON: u8 = 58u8
+
+/// Undoes zsh's metafication: `0x83` followed by `b` stands for the byte `b ^ 0x20`.
+pub fn unmetafy(raw: [u8]) -> Vec<u8> {
+    let n = raw.len()
+    let out = Vec.with_capacity<u8>(n)
+    loop (i: u64 = 0) {
+        if i >= n { break out }
+        let c = raw[i]
+        if c == META && i + 1 < n {
+            out.push(raw[i + 1] ^ 0x20u8)
+            continue(i + 2)
+        }
+        out.push(c)
+        continue(i + 1)
+    }
+}
+
+/// The metafied form of `s`, as zsh writes text to a history file.
+pub fn metafy(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(s) {
+        if c >= META {
+            out.push(META)
+            out.push(c ^ 0x20u8)
+        } else {
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// Length of the extended-format prefix `: <time>:<elapsed>;` at `at`, or 0.
+fn extended_prefix_len(raw: [u8], at: u64) -> u64 {
+    let n = raw.len()
+    let j = at
+    if j >= n || raw[j] != B_COLON { return 0 }
+    j += 1
+    if j >= n || raw[j] != B_SPACE { return 0 }
+    j += 1
+    let first = j
+    while j < n && is_digit(raw[j]) { j += 1 }
+    if j == first { return 0 }
+    if j >= n || raw[j] != B_COLON { return 0 }
+    j += 1
+    let second = j
+    while j < n && is_digit(raw[j]) { j += 1 }
+    if j == second { return 0 }
+    if j >= n || raw[j] != B_SEMI { return 0 }
+    j + 1 - at
+}
+
+/// Whether the text is in zsh's extended history format.
+pub fn is_extended(raw: [u8]) -> bool {
+    extended_prefix_len(raw, 0) > 0
+}
+
+/// The text of one entry, `b[from..to)`, with escaped newlines turned back into newlines.
+fn entry_text(b: [u8], from: u64, to: u64) -> str {
+    let out: Vec<u8> = []
+    loop (i: u64 = from) {
+        if i >= to { break std.text.from_utf8_lossy(out) }
+        if b[i] == B_BACKSLASH && i + 1 < to && b[i + 1] == B_NL {
+            out.push(B_NL)
+            continue(i + 2)
+        }
+        out.push(b[i])
+        continue(i + 1)
+    }
+}
+
+/// Splits history text into entries, oldest first. Both zsh formats are understood: the
+/// extended one (`: <time>:<elapsed>;<command>` per entry) and the plain one (one entry
+/// per line). A backslash before a newline continues the entry, the way zsh writes it.
+pub fn parse(raw: [u8]) -> Vec<str> {
+    let b = unmetafy(raw)
+    let n = b.len()
+    let extended = is_extended(b)
+    let out: Vec<str> = []
+    loop (i: u64 = 0) {
+        if i >= n { break out }
+        let j = i
+        let closed = false
+        while j < n {
+            if b[j] == B_NL {
+                // A backslash before the newline continues the entry, unless what follows
+                // starts a new extended entry (the command simply ended in a backslash).
+                if j == i || b[j - 1] != B_BACKSLASH || (extended && extended_prefix_len(b, j + 1) > 0) {
+                    closed = true
+                    break
+                }
+            }
+            j += 1
+        }
+        let from = i + (if extended { extended_prefix_len(b, i) } else { 0 })
+        out.push(entry_text(b, from, j))
+        continue(if closed { j + 1 } else { n })
+    }
+}
+
+/// Splits NUL-terminated entries, as the shell side prints them, keeping their order.
+pub fn parse_nul(raw: [u8]) -> Vec<str> {
+    let n = raw.len()
+    let out: Vec<str> = []
+    loop (i: u64 = 0) {
+        if i >= n { break out }
+        let j = i
+        while j < n && raw[j] != B_NUL { j += 1 }
+        if j > i { out.push(std.text.from_utf8_lossy(raw[i..j])) }
+        continue(j + 1)
+    }
+}
+
+/// The entries newest first, each distinct text once at its most recent position.
+pub fn unique_newest_first(entries: Vec<str>) -> Vec<str> {
+    let seen = std.Set.new<str>()
+    let out: Vec<str> = []
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        let e = entries[i]
+        if !seen.contains(e) {
+            seen.insert(e.clone())
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+/// The entries in their given order, each distinct text once at its first position.
+pub fn unique_in_order(entries: Vec<str>) -> Vec<str> {
+    let seen = std.Set.new<str>()
+    let out: Vec<str> = []
+    for e in entries {
+        if !seen.contains(e) {
+            seen.insert(e.clone())
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+/// What `prefix` still needs to become `entry`, or "" when `entry` does not continue it.
+fn continuation(entry: str, prefix: str) -> str {
+    if entry.len() <= prefix.len() || !entry.starts_with(prefix) || entry.contains("\n") {
+        return ""
+    }
+    entry[prefix.len()..].clone()
+}
+
+fn starts_with(raw: [u8], from: u64, to: u64, want: [u8]) -> bool {
+    if to - from < want.len() { return false }
+    let i: u64 = 0
+    while i < want.len() {
+        if raw[from + i] != want[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn has_newline(raw: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        if raw[i] == B_NL { return true }
+        i += 1
+    }
+    false
+}
+
+/// The continuation of the most recent single-line entry in `raw` that starts with
+/// `prefix`. The text is scanned backwards in place, so a large history costs no more
+/// than the distance to the first match.
+pub fn suggest_in(raw: [u8], prefix: str) -> str {
+    let n = raw.len()
+    if n == 0 || prefix.is_empty() { return "" }
+    let want = metafy(prefix)
+    let extended = is_extended(raw)
+    // `start`/`end` bound the entry under inspection; `end` is one past its closing newline.
+    loop (start: u64 = n, end: u64 = n) {
+        if start == 0 { break "" }
+        let text_end = if end > 0 && raw[end - 1] == B_NL { end - 1 } else { end }
+        let k = text_end
+        let found = false
+        while k > 0 {
+            k -= 1
+            if raw[k] == B_NL {
+                if k == 0 || raw[k - 1] != B_BACKSLASH || (extended && extended_prefix_len(raw, k + 1) > 0) {
+                    found = true
+                    break
+                }
+            }
+        }
+        let s = if found { k + 1 } else { 0 }
+        let from = s + (if extended { extended_prefix_len(raw, s) } else { 0 })
+        if text_end > from + want.len() && starts_with(raw, from, text_end, want) && !has_newline(raw, from, text_end) {
+            break std.text.from_utf8_lossy(unmetafy(raw[from + want.len()..text_end]))
+        }
+        continue(s, s)
+    }
+}
+
+/// The best suggestion for `prefix`: `recent` (the shell's in-memory entries, newest
+/// first) is consulted before the history file text.
+pub fn suggest(prefix: str, recent: Vec<str>, file: [u8]) -> str {
+    for e in recent {
+        let c = continuation(e, prefix)
+        if !c.is_empty() { return c }
+    }
+    suggest_in(file, prefix)
+}

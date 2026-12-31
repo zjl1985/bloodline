@@ -1,0 +1,77 @@
+namespace bloodline
+
+test "escape and percent signs" {
+    assert ESC.len() == 1
+    assert ESC.byte(0) == 27u8
+    assert sgr("1") == "%{\x1b[1m%}"
+    assert escaped("100%") == "100%%"
+    assert escaped("plain") == "plain"
+}
+
+test "path segment" {
+    assert path_segment("/home/u", "/home/u", 4) == "~"
+    assert path_segment("/home/u/code/proj", "/home/u", 4) == "~/code/proj"
+    assert path_segment("/home/u/a/b/c/d/e", "/home/u", 4) == "…/b/c/d/e"
+    assert path_segment("/etc/hosts", "/home/u", 4) == "/etc/hosts"
+    assert path_segment("/home/user2/x", "/home/u", 4) == "/home/user2/x"
+    assert path_segment("/", "", 4) == "/"
+}
+
+test "git status parsing" {
+    let text = "# branch.oid 0123456789abcdef\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +2 -1\n# stash 3\n1 M. N... 100644 100644 100644 aaa bbb a.txt\n1 .M N... 100644 100644 100644 aaa bbb b.txt\n2 R. N... 100644 100644 100644 aaa bbb R100 c.txt\tc.txt\n? new.txt\n? other.txt\nu UU N... 100644 100644 100644 100644 aaa bbb ccc d.txt\n"
+    let g = parse_git_status(text)
+    assert g.branch == "main"
+    assert !g.detached
+    assert g.oid == "0123456789abcdef"
+    assert g.upstream == "origin/main"
+    assert g.ahead == 2
+    assert g.behind == 1
+    assert g.stash == 3
+    assert g.staged == 2
+    assert g.unstaged == 1
+    assert g.untracked == 2
+    assert g.conflicts == 1
+}
+
+test "git status parsing, detached and empty" {
+    let g = parse_git_status("# branch.oid 0123456789abcdef\n# branch.head (detached)\n")
+    assert g.detached
+    assert g.branch == ""
+    let e = parse_git_status("")
+    assert e.branch == "" && e.staged == 0 && e.ahead == 0
+}
+
+test "git segment" {
+    assert git_segment(GitInfo { branch: "main" }) == "%{\x1b[35m%}main%{\x1b[0m%}"
+    assert git_segment(GitInfo { detached: true, oid: "0123456789abcdef" }) == "%{\x1b[35m%}@0123456%{\x1b[0m%}"
+    assert git_segment(GitInfo { branch: "main", staged: 2, unstaged: 1, untracked: 3, ahead: 1 }) == "%{\x1b[35m%}main%{\x1b[0m%} %{\x1b[32m%}+2%{\x1b[0m%} %{\x1b[33m%}~1%{\x1b[0m%} %{\x1b[36m%}?3%{\x1b[0m%} %{\x1b[2m%}↑1%{\x1b[0m%}"
+}
+
+test "duration text" {
+    assert duration_text(0) == ""
+    assert duration_text(1999) == ""
+    assert duration_text(2000) == "2.0s"
+    assert duration_text(3450) == "3.4s"
+    assert duration_text(59999) == "59.9s"
+    assert duration_text(60000) == "1m 0s"
+    assert duration_text(125000) == "2m 5s"
+}
+
+test "left prompt" {
+    let clean = GitInfo { branch: "main" }
+    assert left(0, "/home/u/code", "/home/u", clean, "❯", 4) == "%{\x1b[1;34m%}~/code%{\x1b[0m%} %{\x1b[35m%}main%{\x1b[0m%} %{\x1b[32m%}❯%{\x1b[0m%} "
+    assert left(127, "/tmp", "/home/u", GitInfo {}, "$", 4) == "%{\x1b[1;34m%}/tmp%{\x1b[0m%} %{\x1b[31m%}127%{\x1b[0m%} %{\x1b[31m%}$%{\x1b[0m%} "
+}
+
+test "right prompt" {
+    assert right(0) == "%{\x1b[2m%}%D{%H:%M}%{\x1b[0m%}"
+    assert right(3400) == "%{\x1b[2m%}3.4s %{\x1b[2m%}%D{%H:%M}%{\x1b[0m%}"
+}
+
+test "parse count" {
+    assert parse_count("+3") == 3
+    assert parse_count("-0") == 0
+    assert parse_count("12") == 12
+    assert parse_count("") == 0
+    assert parse_count("x") == 0
+}

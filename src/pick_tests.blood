@@ -1,0 +1,85 @@
+namespace bloodline
+
+fn sample() -> State {
+    let s = State { entries: ["ls -la", "git status", "git commit -m \"fix\""], query: "", shown: [], selected: 0, offset: 0, rows: 2, chosen: .None }
+    rerank(mut s)
+    s
+}
+
+fn key(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+test "enter accepts the highlighted row" {
+    let s = sample()
+    let action = on_event(mut s, key(terminal.KEY_ENTER, 0), b"")
+    assert action == .Quit
+    match s.chosen {
+        .Some(v) => assert v == "ls -la",
+        .None => assert false,
+    }
+}
+
+test "escape and ctrl-c cancel" {
+    let s = sample()
+    assert on_event(mut s, key(terminal.KEY_ESCAPE, 0), b"") == .Quit
+    assert s.chosen.is_none()
+    let t = sample()
+    assert on_event(mut t, key(99u32, terminal.MOD_CTRL), b"") == .Quit
+    assert t.chosen.is_none()
+}
+
+test "typing narrows the list" {
+    let s = sample()
+    assert on_event(mut s, key(103u32, 0), b"") == .Redraw
+    assert on_event(mut s, key(105u32, 0), b"") == .Redraw
+    assert on_event(mut s, key(116u32, 0), b"") == .Redraw
+    assert s.query == "git"
+    assert s.shown.len() == 2
+    let first = s.entries[s.shown[0]]
+    assert first == "git status" || first == "git commit -m \"fix\""
+    assert on_event(mut s, key(terminal.KEY_BACKSPACE, 0), b"") == .Redraw
+    assert s.query == "gi"
+    assert on_event(mut s, key(117u32, terminal.MOD_CTRL), b"") == .Redraw
+    assert s.query == ""
+    assert s.shown.len() == 3
+}
+
+test "arrows move the selection" {
+    let s = sample()
+    assert on_event(mut s, key(terminal.KEY_DOWN, 0), b"") == .Redraw
+    assert s.selected == 1
+    assert on_event(mut s, key(terminal.KEY_UP, 0), b"") == .Redraw
+    assert s.selected == 0
+    assert on_event(mut s, key(terminal.KEY_UP, 0), b"") == .Redraw
+    assert s.selected == 0
+    on_event(mut s, key(terminal.KEY_DOWN, 0), b"")
+    on_event(mut s, key(terminal.KEY_DOWN, 0), b"")
+    assert s.selected == 2
+    assert s.offset == 1
+    on_event(mut s, key(terminal.KEY_ENTER, 0), b"")
+    match s.chosen {
+        .Some(v) => assert v == "git commit -m \"fix\"",
+        .None => assert false,
+    }
+}
+
+test "the frame shows the entries" {
+    let s = sample()
+    let app = tui.TestApp.new<Msg>(40, 10)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("ls -la")
+    assert app.contains("git status")
+    assert app.contains("3/3")
+}
+
+test "keys reach the application and carriage return is enter" {
+    let s = sample()
+    let app = tui.TestApp.new<Msg>(40, 10)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.press(terminal.KEY_ENTER, 0).is_none()
+    assert app.press(103u32, 0).is_none()
+    let events = app.feed_bytes(b"git\r")
+    assert events.len() == 4
+    assert events[3] == terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS, key: 13u32 }
+}

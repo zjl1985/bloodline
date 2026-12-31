@@ -1,0 +1,96 @@
+namespace bloodline
+
+test "metafied bytes" {
+    let raw: Vec<u8> = [0x83u8, 0xC4u8, 0x80u8, 0x83u8, 0xA3u8, 0x41u8]
+    let out = unmetafy(raw)
+    assert out.len() == 4
+    assert out[0] == 0xE4u8
+    assert out[1] == 0x80u8
+    assert out[2] == 0x83u8
+    assert out[3] == 0x41u8
+    let round = metafy("echo 你好")
+    assert round.len() == 5 + 12
+}
+
+test "extended format" {
+    assert is_extended(std.bytes.of_str(": 100:0;echo one\n"))
+    assert !is_extended(std.bytes.of_str("echo one\n"))
+    assert !is_extended(std.bytes.of_str(": 100:0 echo\n"))
+    let entries = parse(std.bytes.of_str(": 100:0;echo one\n: 101:2;echo a\\\nb\n: 102:0;echo two\n"))
+    assert entries.len() == 3
+    assert entries[0] == "echo one"
+    assert entries[1] == "echo a\nb"
+    assert entries[2] == "echo two"
+}
+
+test "plain format" {
+    let entries = parse(std.bytes.of_str("ls\nls -la\necho a\\\nb\n"))
+    assert entries.len() == 3
+    assert entries[0] == "ls"
+    assert entries[1] == "ls -la"
+    assert entries[2] == "echo a\nb"
+}
+
+test "a command ending in a backslash" {
+    let entries = parse(std.bytes.of_str(": 1:0;echo tail\\\n: 2:0;echo next\n"))
+    assert entries.len() == 2
+    assert entries[0] == "echo tail\\"
+    assert entries[1] == "echo next"
+}
+
+test "metafied entries" {
+    let entries = parse(metafy(": 1:0;echo 你好\n: 2:0;ls\n"))
+    assert entries.len() == 2
+    assert entries[0] == "echo 你好"
+    assert entries[1] == "ls"
+}
+
+test "nul separated entries" {
+    let out = parse_nul(std.bytes.of_str("git status\0ls -la\0\0echo hi\0"))
+    assert out.len() == 3
+    assert out[0] == "git status"
+    assert out[1] == "ls -la"
+    assert out[2] == "echo hi"
+}
+
+test "unique newest first" {
+    let out = unique_newest_first(["a", "b", "a", "c", "b"])
+    assert out.len() == 3
+    assert out[0] == "b"
+    assert out[1] == "c"
+    assert out[2] == "a"
+}
+
+test "suggest picks the most recent single-line match" {
+    let raw = std.bytes.of_str(": 1:0;git status\n: 2:0;git commit -m x\n: 3:0;git status --short\n: 4:0;git\n")
+    assert suggest_in(raw, "git") == " status --short"
+    assert suggest_in(raw, "git c") == "ommit -m x"
+    assert suggest_in(raw, "git status") == " --short"
+    assert suggest_in(raw, "git status --short") == ""
+    assert suggest_in(raw, "ls") == ""
+    assert suggest_in(raw, "") == ""
+    assert suggest_in(std.bytes.of_str(""), "git") == ""
+}
+
+test "suggest in plain format and without a final newline" {
+    let raw = std.bytes.of_str("make test\nmake build")
+    assert suggest_in(raw, "make") == " build"
+}
+
+test "suggest skips multi-line entries" {
+    let raw = std.bytes.of_str(": 1:0;git status\n: 2:0;git log \\\n--oneline\n")
+    assert suggest_in(raw, "git") == " status"
+}
+
+test "suggest with a non-ASCII prefix" {
+    let raw = metafy(": 1:0;echo 你好世界\n: 2:0;echo 你好\n")
+    assert suggest_in(raw, "echo 你") == "好"
+    assert suggest_in(raw, "echo 你好世") == "界"
+}
+
+test "recent entries win over the file" {
+    let file = std.bytes.of_str(": 1:0;git status\n")
+    assert suggest("git", ["git stash pop", "git status --short"], file) == " stash pop"
+    assert suggest("git", ["git"], file) == " status"
+    assert suggest("git", [], file) == " status"
+}

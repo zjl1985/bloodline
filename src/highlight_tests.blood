@@ -1,0 +1,88 @@
+namespace bloodline
+
+fn hl(line: str) -> str {
+    render(line, lex(line, []), Theme {})
+}
+
+test "command and options" {
+    assert hl("ls") == "0 2 fg=green\n"
+    assert hl("ls -la --color") == "0 2 fg=green\n3 6 fg=cyan\n7 14 fg=cyan\n"
+    assert hl("cd /tmp") == "0 2 fg=green\n"
+}
+
+test "quotes" {
+    assert hl("echo \"hello world\"") == "0 4 fg=green\n5 18 fg=yellow\n"
+    assert hl("echo 'it''s'") == "0 4 fg=green\n5 9 fg=yellow\n9 12 fg=yellow\n"
+}
+
+test "expansions" {
+    assert hl("echo $$(date)") == "0 4 fg=green\n5 12 fg=cyan\n"
+    assert hl("echo \"a $$(b) c\"") == "0 4 fg=green\n5 15 fg=yellow\n8 12 fg=cyan\n"
+    assert hl("echo $${x:-$$(y)}") == "0 4 fg=green\n5 15 fg=cyan\n"
+    assert hl("echo $$(echo \"a)b\")") == "0 4 fg=green\n5 18 fg=cyan\n"
+    assert hl("echo `ls`") == "0 4 fg=green\n5 9 fg=cyan\n"
+}
+
+test "unterminated" {
+    assert hl("echo \"oops") == "0 4 fg=green\n5 10 fg=red,bold\n"
+    assert hl("echo $$(date") == "0 4 fg=green\n5 11 fg=red,bold\n"
+    assert hl("echo 'oops") == "0 4 fg=green\n5 10 fg=red,bold\n"
+}
+
+test "assignments" {
+    assert hl("FOO=bar cmd") == "0 4 fg=white\n8 11 fg=green\n"
+    assert hl("A=1 B+=2 cmd") == "0 2 fg=white\n4 7 fg=white\n9 12 fg=green\n"
+    assert hl("arr[1]=x cmd") == "0 7 fg=white\n9 12 fg=green\n"
+}
+
+test "pipelines and separators" {
+    assert hl("cat a | grep b") == "0 3 fg=green\n8 12 fg=green\n"
+    assert hl("a && b || c; d") == "0 1 fg=green\n5 6 fg=green\n10 11 fg=green\n13 14 fg=green\n"
+    assert hl("(cd x; ls)") == "1 3 fg=green\n7 9 fg=green\n"
+}
+
+test "redirections" {
+    assert hl("echo a > out 2>&1") == "0 4 fg=green\n7 8 fg=yellow\n13 16 fg=yellow\n"
+    assert hl("cmd &>>log") == "0 3 fg=green\n4 7 fg=yellow\n"
+    assert hl(">out cmd") == "0 1 fg=yellow\n5 8 fg=green\n"
+}
+
+test "reserved words" {
+    assert hl("if true; then echo; fi") == "0 2 fg=yellow\n3 7 fg=green\n9 13 fg=yellow\n14 18 fg=green\n20 22 fg=yellow\n"
+    assert hl("[[ -f x ]]") == "0 2 fg=yellow\n8 10 fg=yellow\n"
+    assert hl("! foo") == "0 1 fg=yellow\n2 5 fg=green\n"
+    assert hl("{ ls; }") == "0 1 fg=yellow\n2 4 fg=green\n6 7 fg=yellow\n"
+    assert hl("repeat 3 echo") == "0 6 fg=yellow\n9 13 fg=green\n"
+}
+
+test "precommands" {
+    assert hl("command ls") == "0 7 fg=green,underline\n8 10 fg=green\n"
+    assert hl("docker exec -it x") == "0 6 fg=green\n12 15 fg=cyan\n"
+}
+
+test "globs and history" {
+    assert hl("echo *.txt") == "0 4 fg=green\n5 6 fg=blue,bold\n"
+    assert hl("echo [ab]?") == "0 4 fg=green\n5 9 fg=blue,bold\n9 10 fg=blue,bold\n"
+    assert hl("echo !!") == "0 4 fg=green\n5 7 fg=blue,bold\n"
+    assert hl("echo ! foo") == "0 4 fg=green\n"
+}
+
+test "comments" {
+    assert hl("# hi") == "0 4 fg=8\n"
+    assert hl("ls # hi") == "0 2 fg=green\n3 7 fg=8\n"
+    assert hl("echo a#b") == "0 4 fg=green\n"
+}
+
+test "character offsets" {
+    assert hl("echo 你好") == "0 4 fg=green\n"
+    assert hl("é && cmd") == "0 1 fg=green\n5 8 fg=green\n"
+}
+
+test "aliases, paths and unknown path commands" {
+    let theme = Theme { alias: "A", command: "C", builtin: "B", path: "P", unknown: "U" }
+    assert render("ll", lex("ll", ["ll"]), theme) == "0 2 A\n"
+    assert render("cd", lex("cd", ["cd"]), theme) == "0 2 A\n"
+    assert render("cat f.txt", resolve_paths("cat f.txt", lex("cat f.txt", []), { p => p == "f.txt" }), theme) == "0 3 C\n4 9 P\n"
+    assert render("./nope", resolve_paths("./nope", lex("./nope", []), { _ => false }), theme) == "0 6 U\n"
+    assert render("./run", resolve_paths("./run", lex("./run", []), { _ => true }), theme) == "0 5 P\n"
+}

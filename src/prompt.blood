@@ -1,0 +1,218 @@
+namespace bloodline
+
+// The prompt: the working directory, git state and the last exit status on the left, the
+// duration of the last command and a clock on the right. Output is zsh prompt syntax:
+// colour sequences are wrapped in %{ %} and literal percent signs are doubled.
+
+const ESC: str = "\x1b"
+const DOT: u8 = 46u8
+const LETTER_A: u8 = 65u8
+const LETTER_D: u8 = 68u8
+const LETTER_U: u8 = 85u8
+
+/// The working directory as zsh would show it: `~` for the home directory and at most
+/// `depth` trailing components.
+pub fn path_segment(cwd: str, home: str, depth: u64) -> str {
+    let shown = if !home.is_empty() && cwd == home {
+        "~"
+    } else if !home.is_empty() && cwd.starts_with(home) && cwd.len() > home.len() && cwd.byte(home.len()) == 47u8 {
+        let rest = cwd[home.len()..].clone()
+        "~$rest"
+    } else {
+        cwd.clone()
+    }
+    let parts = shown.split("/")
+    let keep = if depth < 2 { 2 } else { depth }
+    if parts.len() <= keep { return shown }
+    let tail = std.text.join(parts.slice(parts.len() - keep, parts.len()), "/")
+    "…/$tail"
+}
+
+/// What `git status --porcelain=v2 --branch` says about the repository.
+@derive(Eq, Show)
+pub struct GitInfo {
+    pub branch: str = "",
+    pub detached: bool = false,
+    pub oid: str = "",
+    pub upstream: str = "",
+    pub ahead: u64 = 0,
+    pub behind: u64 = 0,
+    pub staged: u64 = 0,
+    pub unstaged: u64 = 0,
+    pub untracked: u64 = 0,
+    pub conflicts: u64 = 0,
+    pub stash: u64 = 0,
+}
+
+/// A decimal count, ignoring a leading `+` or `-`.
+pub fn parse_count(s: str) -> u64 {
+    let n = s.len()
+    let i: u64 = if n > 0 && (s.byte(0) == 43u8 || s.byte(0) == 45u8) { 1 } else { 0 }
+    let v: u64 = 0
+    while i < n && is_digit(s.byte(i)) {
+        v = v * 10 + (s.byte(i) - 48u8).to_u64()
+        i += 1
+    }
+    v
+}
+
+fn is_unmerged(x: u8, y: u8) -> bool {
+    x == LETTER_U || y == LETTER_U || (x == LETTER_A && y == LETTER_A) || (x == LETTER_D && y == LETTER_D)
+}
+
+/// Parses `git status --porcelain=v2 --branch --show-stash` output.
+pub fn parse_git_status(text: str) -> GitInfo {
+    let g = GitInfo {}
+    for line in text.lines() {
+        if line.starts_with("# branch.oid ") {
+            g.oid = line[13..].clone()
+        } else if line.starts_with("# branch.head ") {
+            let head = line[14..]
+            if head == "(detached)" {
+                g.detached = true
+            } else {
+                g.branch = head.clone()
+            }
+        } else if line.starts_with("# branch.upstream ") {
+            g.upstream = line[18..].clone()
+        } else if line.starts_with("# branch.ab ") {
+            let ab = line[12..].clone()
+            let fields = ab.split(" ")
+            if fields.len() >= 2 {
+                g.ahead = parse_count(fields[0])
+                g.behind = parse_count(fields[1])
+            }
+        } else if line.starts_with("# stash ") {
+            g.stash = parse_count(line[8..])
+        } else if line.starts_with("1 ") || line.starts_with("2 ") {
+            if line.len() >= 4 {
+                let x = line.byte(2)
+                let y = line.byte(3)
+                if is_unmerged(x, y) {
+                    g.conflicts += 1
+                } else {
+                    if x != DOT { g.staged += 1 }
+                    if y != DOT { g.unstaged += 1 }
+                }
+            }
+        } else if line.starts_with("u ") {
+            g.conflicts += 1
+        } else if line.starts_with("? ") {
+            g.untracked += 1
+        }
+    }
+    g
+}
+
+/// Wraps an SGR sequence so that zsh does not count its width.
+fn sgr(code: str) -> str {
+    "%{${ESC}[${code}m%}"
+}
+
+/// `s` with `%` doubled, so that zsh prompt expansion leaves it alone.
+fn escaped(s: str) -> str {
+    std.text.join(s.split("%"), "%%")
+}
+
+/// " <sign><count>" in a colour, or "" when the count is zero.
+fn badge(count: u64, sign: str, color: str) -> str {
+    if count == 0 { return "" }
+    let c = sgr(color)
+    let r = sgr("0")
+    " $c$sign$count$r"
+}
+
+/// The git part of the prompt: the branch and counts of changed files.
+pub fn git_segment(g: GitInfo) -> str {
+    if g.branch.is_empty() && !g.detached { return "" }
+    let c = sgr("35")
+    let r = sgr("0")
+    let out = ""
+    if g.detached {
+        let short = if g.oid.len() > 7 { g.oid[..7].clone() } else { g.oid.clone() }
+        out.push("$c@$short$r")
+    } else {
+        let name = escaped(g.branch)
+        out.push("$c$name$r")
+    }
+    out.push(badge(g.staged, "+", "32"))
+    out.push(badge(g.unstaged, "~", "33"))
+    out.push(badge(g.untracked, "?", "36"))
+    out.push(badge(g.conflicts, "!", "1;31"))
+    out.push(badge(g.ahead, "↑", "2"))
+    out.push(badge(g.behind, "↓", "2"))
+    out.push(badge(g.stash, "*", "2"))
+    out
+}
+
+/// `ms` as "1.5s" or "2m 3s"; "" below two seconds.
+pub fn duration_text(ms: u64) -> str {
+    if ms < 2000 { return "" }
+    if ms < 60000 {
+        let tenths = ms / 100
+        return "${tenths / 10}.${tenths % 10}s"
+    }
+    let secs = ms / 1000
+    "${secs / 60}m ${secs % 60}s"
+}
+
+/// The left prompt: directory, git state, the exit status when it is not zero, and the
+/// prompt symbol (green after success, red after a failure).
+pub fn left(status: u64, cwd: str, home: str, g: GitInfo, symbol: str, depth: u64) -> str {
+    let r = sgr("0")
+    let c_path = sgr("1;34")
+    let path = escaped(path_segment(cwd, home, depth))
+    let out = "$c_path$path$r"
+    let git = git_segment(g)
+    if !git.is_empty() { out.push(" $git") }
+    if status != 0 {
+        let c_err = sgr("31")
+        out.push(" $c_err$status$r")
+    }
+    let c_sym = sgr(if status == 0 { "32" } else { "31" })
+    let sym = escaped(symbol)
+    out.push(" $c_sym$sym$r ")
+    out
+}
+
+/// The right prompt: how long the last command took and a clock.
+pub fn right(duration_ms: u64) -> str {
+    let c = sgr("2")
+    let r = sgr("0")
+    let out = ""
+    let dur = duration_text(duration_ms)
+    if !dur.is_empty() { out.push("$c$dur ") }
+    out.push("$c%D{%H:%M}$r")
+    out
+}
+
+const GIT_TIMEOUT_NS: u64 = 400000000u64
+
+fn git_status(cwd: str, untracked: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "--no-optional-locks")
+    std.sys.arg(mut cmd, "status")
+    std.sys.arg(mut cmd, "--porcelain=v2")
+    std.sys.arg(mut cmd, "--branch")
+    std.sys.arg(mut cmd, "--show-stash")
+    std.sys.arg(mut cmd, untracked)
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.timeout(mut cmd, GIT_TIMEOUT_NS)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .None }
+    let failed = match out.status {
+        .Code { code } => code != 0u8,
+        _ => true,
+    }
+    if failed || out.timed_out { return .None }
+    .Some(std.text.from_utf8_lossy(out.stdout))
+}
+
+/// The state of the repository at `cwd`, or `.None` outside a repository and when git
+/// is missing. A slow untracked-file scan falls back to a status without it.
+pub fn git_info(cwd: str) -> Option<GitInfo> needs { std.sys.Process } {
+    let full = git_status(cwd, "-unormal")
+    if full is .Some(text) { return .Some(parse_git_status(text)) }
+    let fast = git_status(cwd, "-uno")
+    if fast is .Some(text) { return .Some(parse_git_status(text)) }
+    .None
+}
