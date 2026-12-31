@@ -44,8 +44,8 @@ if [[ -o interactive && -z $_bloodline_loaded ]]; then
 
     # The names a command word is checked against, refreshed before every prompt.
     _bloodline_refresh() {
-      typeset -g _bloodline_aliases="${(pj:\n:)${(k)aliases}}"
-      typeset -g _bloodline_builtins="${(pj:\n:)${(k)builtins}}"
+      typeset -g _bloodline_aliases="${(pj:\n:)${(@k)aliases}}"
+      typeset -g _bloodline_builtins="${(pj:\n:)${(@k)builtins}}"
       typeset -g _bloodline_functions="${(pj:\n:)${(@k)functions:#_*}}"
     }
     _bloodline_refresh
