@@ -132,6 +132,9 @@ if not options.zshrc:
             ms.append((time.perf_counter() - start) * 1000)
             frames.append(len(frame))
             assert b"\x1b[J" not in frame and "╭".encode() not in frame, frame
+            assert b"$'\\e[" not in frame, frame
+            # The old and new selection rows must both erase any stale tail.
+            assert frame.count(b"\x1b[0m\x1b[K") == (1 if i == 0 else 2), frame
         print(f"{len(frames)} hover frames, median {statistics.median(frames):.0f} bytes, "
               f"median {statistics.median(ms):.2f} ms, p95 {sorted(ms)[int(len(ms)*.95)]:.2f} ms")
 

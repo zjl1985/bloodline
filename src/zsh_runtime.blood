@@ -166,6 +166,9 @@ const ZSH_RUNTIME: str = r##"
       for (( i=1; i<=$#fresh; i++ )); do
         [[ $old[i] == "$fresh[i]" ]] && continue
         patch+=$'\r\e['"$(( i-previous ))B$fresh[i]"$'\e[0m'
+        # A shorter replacement must erase the old suffix as well. Reset
+        # video attributes first so erase uses the terminal background.
+        patch+=$'\e[K'
         previous=$i
       done
       if [[ -n $patch ]]; then
@@ -191,7 +194,7 @@ const ZSH_RUNTIME: str = r##"
         _bl_width "$text"
         # Never let a very long label wrap into the next logical row.
         if (( REPLY > width )); then line="${(mr:width-1:)text}…"; fi
-        rows+=("$line")
+        rows+=("$line"$'\e[0m\e[K')
         (( $#rows >= height )) && break
       done
       repeat $(( $#rows-1 )); do reserve+=$'\n'; done
