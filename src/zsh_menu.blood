@@ -582,7 +582,11 @@ const ZSH_MENU: str = r##"
       setopt extendedglob
       local REPLY text='' reset=$'\e[0m' dim=$'\e[2m' color name desc line pair mark='' frame='' fit=''
       local -a frames labels
-      local accent=${_bl_sgr[matching-char]:-$'\e[1;36m'}
+      # Decode defaults separately: nested ANSI quotes in a double-quoted
+      # parameter expansion can become literal text on zsh 5.9.
+      local accent=${_bl_sgr[matching-char]-} selection=${_bl_sgr[selected-text]-}
+      [[ -n $accent ]] || accent=$'\e[1;36m'
+      [[ -n $selection ]] || selection=$'\e[7m'
       local -i i j k end rows width cell cells maxlen=0 size
       case $_bl_menu_mode in
         ask)
@@ -680,7 +684,7 @@ const ZSH_MENU: str = r##"
         esac
         mark='  '
         if (( i == _bl_selected )); then
-          mark="${accent}› $reset${_bl_sgr[selected-text]:-$'\e[7m'}"$'\e[1m'
+          mark="${accent}› $reset$selection"$'\e[1m'
         elif [[ -n $color ]]; then mark+=$'\e['"$color"m; fi
         _bl_width "$name"
         size=$REPLY

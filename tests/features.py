@@ -85,6 +85,7 @@ with Session(binary, before="short_prompt='> '; PROMPT='${short_prompt}'",
     s.read()
     s.send("\x1b[<35;16;10M")
     frame = s.read(.12)
+    assert b"$'\\e[" not in frame and b"\x1b[7m" in frame, frame
     assert b"\x1b[J" not in frame and "╭".encode() not in frame, frame
     assert frame.count(b"\x1b[?2026h") == frame.count(b"\x1b[?2026l") == 1, frame
     s.send("".join(f"\x1b[<35;{x};10M" for x in range(17, 24)))
@@ -204,7 +205,9 @@ compdef _duplicate cd
     assert len(d["choices"].splitlines()) == 18 and all(v.endswith("/") for v in d["choices"].splitlines())
     assert "╭" in d["message"] and "╯" in d["message"]
     check(s.probe("\t"), index=1, choices=d["choices"])
-    assert "╭" in s.probe()["message"]
+    selected = s.probe()["message"]
+    rows = re.sub(r"\x1b\[[0-9;:]*m", "", selected).splitlines()
+    assert "╭" in selected and "›" in selected and len(set(map(len, rows))) == 1, rows
     check(s.probe("\x1b", .1), buffer="cd ", menu="")
     d = wait_for(s, "\x15c dir\\ 03\t", menu="menu", choices="dir 03/")
     check(s.probe("\r"), buffer="c dir\\ 03/")
