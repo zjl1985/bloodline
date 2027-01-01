@@ -221,7 +221,7 @@ const ZSH_RUNTIME: str = r##"
         geometry="$COLUMNS:$LINES:$_bl_box_left:$_bl_cell_width:$_bl_menu_rows:$_bl_top"
       fi
       if [[ -n $_bl_message ]]; then
-        if [[ $1 != hover ]] || ! _bl_patch_menu "$geometry"; then _bl_message_rows "$_bl_message"; fi
+        if [[ $1 != update ]] || ! _bl_patch_menu "$geometry"; then _bl_message_rows "$_bl_message"; fi
       elif [[ -n $_bl_last_message ]]; then zle -M ''; fi
       _bl_frame_key=$geometry _bl_last_message=$_bl_message
       return 0
@@ -229,13 +229,14 @@ const ZSH_RUNTIME: str = r##"
 
     # A motion report is a ZLE widget even when the pointer stays over
     # the same item. Do not reissue zle -M (erase + redraw) for that case.
+    typeset -gi _bl_painted_selection=0
     typeset -g _bl_painted_state=''
     _bloodline_redraw() {
       (( _bl_active && ! _bl_redrawing )) || return 0
       emulate -L zsh
       setopt extendedglob
       local -F 6 started=$EPOCHREALTIME
-      local -i changed=0 motion=$_bl_passive
+      local -i changed=0 motion=$_bl_passive sync=0
       _bl_passive=0
       local state="$COLUMNS:$LINES:$_bl_selected:$_bl_answer:$_bl_popup:$_bl_dir_index:$_bl_matrix:$_bl_debug_text:$_bl_menu_mode:$_bl_tooltip"
       if (( motion && _bl_last_pos == CURSOR )) && [[ $_bl_last_line == "$BUFFER" && $_bl_painted_state == "$state" ]]; then
@@ -258,7 +259,11 @@ const ZSH_RUNTIME: str = r##"
               (( _bl_auto_due=EPOCHREALTIME + 0.04 ))
             elif _bloodline_on BLOODLINE_COMPLETE && _bloodline_on BLOODLINE_TAB && [[ -z $_bl_menu_mode && -n $BUFFER && $#BUFFER -lt 2048 && $CURSOR -eq $#BUFFER &&
                  ( $_bl_cfg[auto-suggest] == true || $_bl_cfg[auto-suggest-inline] == true ) ]]; then
-              (( _bl_auto_due=EPOCHREALTIME + 0.12 ))
+              # Follow an open menu or argument boundary quickly, while
+              # debouncing command prefixes during uninterrupted typing.
+              local -F delay=0.12
+              if [[ -n $_bl_frame_key || $LBUFFER == *[[:space:]/] ]]; then delay=0.04; fi
+              (( _bl_auto_due=EPOCHREALTIME + delay ))
             else _bl_auto_due=0; fi
           fi
           _bl_cursor_move
@@ -275,8 +280,11 @@ const ZSH_RUNTIME: str = r##"
           region_highlight=("${preserved[@]}" "${(@)region_highlight/%/ memo=bloodline}")
         fi
         # Keep the clear, preview and restored cursor in one terminal frame.
-        if (( motion )); then _bl_emit $'\e[?2026h'; fi
-        if (( motion && !changed )); then _bl_paint_message hover; else _bl_paint_message; fi
+        sync=$motion
+        if [[ $_bl_menu_mode == menu && -n $_bl_frame_key ]] && (( _bl_selected != _bl_painted_selection )); then sync=1; fi
+        _bl_painted_selection=$_bl_selected
+        if (( sync )); then _bl_emit $'\e[?2026h'; fi
+        if (( sync && !changed )); then _bl_paint_message update; else _bl_paint_message; fi
         if (( _bl_fill_active && changed )); then
           _bl_prompt_render
           if _bloodline_on BLOODLINE_PROMPT; then zle reset-prompt; fi
@@ -285,7 +293,7 @@ const ZSH_RUNTIME: str = r##"
         _bl_schedule
         _bl_measure redraw "$started"
       } always {
-        if (( motion )); then _bl_emit $'\e[?2026l'; fi
+        if (( sync )); then _bl_emit $'\e[?2026l'; fi
         _bl_redrawing=0
       }
       return 0

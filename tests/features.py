@@ -50,13 +50,31 @@ printf 'Options:\\n  -v, --verbose   Be loud\\n  -q, --quiet     Be quiet\\n'
 }
 
 with Session(binary, before="BLOODLINE_HOVER=0\nalias ls='eza --icons'\nalias lscheck='true'\nalias blsolo5214='true'") as s:
-    d = wait_for(s, "ls", buffer="ls", menu="menu", mouse=1)
+    check(s.probe("ls", .32), buffer="ls", menu="", mouse=1)
+    d = wait_for(s, "\t", menu="menu", index=1)
     assert "lscheck" in d["choices"] and all(v.startswith("ls") for v in d["choices"].splitlines())
     assert b"\x1b[?1002h" in s.trace and b"\x1b[?1003h" not in s.trace
     check(s.probe("\x1b[<35;10;8M"), buffer="ls", tip="")
-    wait_for(s, "\t", menu="menu")
     check(s.probe("\x1b", .1), buffer="ls", menu="")
     check(s.probe("\x15blsolo5214", .4), buffer="blsolo5214", menu="")
+
+with Session(binary, before="docker() { :; }; dockertest() { :; }") as s:
+    for cmd in ("docker", "echo", "git", "echo hi | ls"):
+        check(s.probe("\x15" + cmd, .28), menu="", buffer=cmd)
+    d = wait_for(s, "\x15docke", menu="menu")
+    assert "docker" in d["choices"].splitlines()
+    check(s.probe("r", .3), buffer="docker", menu="")
+    d = wait_for(s, "\x15git ", menu="menu", index=0)
+    assert "status" in d["choices"].splitlines()
+    s.read()
+    s.send("\t")
+    frame = s.read(.15)
+    assert b"\x1b[J" not in frame and frame.count(b"?2026h") == frame.count(b"?2026l") == 1, frame
+    assert "╭" in s.probe()["message"]
+    check(s.probe("\x1b", .1), buffer="git ", menu="")
+    d = wait_for(s, "--", menu="menu")
+    assert "--version" in d["choices"].splitlines()
+
 
 with Session(binary, before="short_prompt='> '; PROMPT='${short_prompt}'",
              after="bloodline --set-delayed-startup-ms 0", files={"doc.md": "", "docs.txt": ""}) as s:
@@ -177,8 +195,9 @@ _duplicate() { compadd -- dir ordinary }
 compdef _icons eza ls
 compdef _duplicate cd
 """) as s:
-    check(s.probe("ls ", .35), menu="", buffer="ls ")
-    d = wait_for(s, "\t", menu="menu")
+    d = wait_for(s, "ls ", menu="menu", buffer="ls ", index=0)
+    assert "╭" in d["message"]
+    check(s.probe("\t"), menu="menu", index=1, choices=d["choices"])
     assert set(d["choices"].splitlines()) == {"state", "ordinary", *(f"dir {i:02}/" for i in range(18))}, d
     check(s.probe("\x1b", .1), buffer="ls ")
     d = wait_for(s, "\x15cd ", menu="menu", index=0)

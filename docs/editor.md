@@ -57,15 +57,15 @@ bloodline editor --show-inline-history true --show-inline-history-metadata true
   It stays below the input to keep previous command output intact.
   Hover updates only the changed rows when the geometry is stable.
   Wrapped input and animated descriptions use a full redraw.
-- For command names, prefix matches take priority. Fuzzy search runs only
-  when there are no prefix matches. An exact match with no alternatives
-  hides the automatic popup. A typed prefix such as `ls` can still match
-  `lsof`. The automatic list uses one column anchored at the current word.
+- An executable, alias, function or builtin already recognized by zsh
+  keeps the command line quiet. Press Tab to see alternatives. Incomplete
+  command names use prefix matching first and fuzzy search as a fallback.
 - After `cd `, `pushd ` or `rmdir `, the dropdown lists only directories.
-  Tab keeps the same layout. Directory names include a trailing slash.
-  For `ls `, `eza ` and `cat `, type a path prefix or press Tab to list files.
-  Flags supplied by aliases do not request option values. Use Alt+/ for
-  native zsh completion, including special directory shortcuts.
+  After `ls ` or `eza `, it lists files and directories. For `cat `, type
+  a path prefix or press Tab. Flags supplied by aliases do not request
+  option values. Alt+/ invokes native zsh completion.
+- Tab keeps an open dropdown in place. Keyboard and mouse navigation
+  update only changed rows when the layout stays stable.
 - An automatic list starts without a selected row. Tab promotes a candidate.
   With exactly one result already displayed, Tab accepts it. Escape restores
   the exact query. Enter on a selected preview edits the line without running it.

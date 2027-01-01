@@ -20,7 +20,7 @@ const ZSH_MENU: str = r##"
     }
     _bl_ls_parse
 
-    typeset -gi _bl_paths_only=0 _bl_dirs_only=0
+    typeset -gi _bl_dropdown=0 _bl_paths_only=0 _bl_dirs_only=0
     _bl_context() {
       emulate -L zsh
       setopt extendedglob nonomatch
@@ -236,6 +236,11 @@ const ZSH_MENU: str = r##"
       fi
       if (( $#_bl_native )); then
         print -rl -- "${_bl_native[@]}" | command "$_bloodline_bin" complete rank "${args[@]}"
+      fi
+      if [[ $prog == git && $#_bl_words == 1 && $q == -* && $#_bl_native == 0 && -z $data ]]; then
+        print -rl -- --version --help --no-pager --paginate --git-dir= --work-tree= --bare --no-replace-objects --exec-path --html-path --man-path --info-path |
+          command "$_bloodline_bin" complete rank "${args[@]}"
+        return
       fi
       if [[ $prog == git && $#_bl_words == 1 && $q != -* && $#_bl_native == 0 ]]; then
         print -rl -- add branch checkout cherry-pick clone commit diff fetch init log merge pull push rebase remote reset restore show stash status switch tag |
@@ -473,13 +478,17 @@ const ZSH_MENU: str = r##"
       _bl_context
       [[ -n $_bl_query || -n $_bl_command_name ]] || return 0
       [[ -n $_bl_command_name || $#_bl_query -ge 2 ]] || return 0
-      # A blank directory argument is useful to browse. For file commands
-      # wait for a prefix or an explicit Tab rather than listing everything.
-      if (( _bl_paths_only && !_bl_dirs_only )) && [[ -z $_bl_query ]]; then return 0; fi
+      # Only suppress automatic command-name menus. Explicit Tab, path
+      # arguments and variable names use their own completion contexts.
+      if [[ -z $_bl_command_name && -z $_bl_param ]] &&
+         builtin whence -- "$_bl_query" >/dev/null 2>&1; then return 0; fi
+      if [[ $_bl_command_name == cat && -z $_bl_query ]]; then return 0; fi
       _bl_menu_trigger=0
       _bl_begin_menu
     }
     _bl_begin_menu() {
+      # Choosing an entry must not turn an open dropdown into a grid.
+      (( _bl_dropdown = !_bl_menu_trigger || _bl_paths_only || _bl_filtering && _bl_dropdown ))
       _bl_task_line=$BUFFER
       _bl_menu_started=$EPOCHREALTIME
       _bl_menu_mode=waiting _bl_native=()
@@ -540,7 +549,7 @@ const ZSH_MENU: str = r##"
       if (( ! _bl_selected )) && [[ $_bl_menu_trigger != 1 ]]; then
         _bl_context
         local prog=$_bl_command_name
-        if (( ! _bl_paths_only )) && [[ $_bl_cfg[use-flycomp] == true && ( -z $_bl_query || $_bl_query == - || $_bl_query == -- ) &&
+        if (( ! _bl_paths_only )) && [[ $_bl_menu_mode != (menu|background) && $prog != git && $_bl_cfg[use-flycomp] == true && ( -z $_bl_query || $_bl_query == - || $_bl_query == -- ) &&
               ! -f $_bl_cfg[flycomp-output]/$prog.json && -z $_comps[$prog] ]] && _bl_can_generate; then
           _bl_ask_generate
           return
@@ -576,7 +585,7 @@ const ZSH_MENU: str = r##"
           labels[_bl_answer]="[$labels[_bl_answer]]"
           _bl_message="Generate completions for $_bl_generation? May run --help."$'\n'"${(j:    :)labels}    (y/n/b)"
           return ;;
-        waiting) if (( _bl_menu_trigger )); then _bl_message='Completing …'; fi; return ;;
+        waiting) if (( _bl_menu_trigger && ! _bl_paths_only && EPOCHREALTIME - _bl_menu_started >= 0.15 )); then _bl_message='Completing …'; fi; return ;;
         generating) _bl_message="Generating completions for $_bl_generation …"; return ;;
         result|empty) _bl_message=$_bl_notice; return ;;
         menu) ;;
@@ -590,7 +599,7 @@ const ZSH_MENU: str = r##"
       (( width > 8 )) || return 0
       _bl_cols=1
       _bl_box_left=0 _bl_box_border=0
-      if (( (! _bl_menu_trigger || _bl_paths_only) && width >= 16 && LINES >= 7 )); then
+      if (( _bl_dropdown && width >= 16 && LINES >= 7 )); then
         # Anchor to the typed word, never to the length of a hovered preview.
         local -a reply
         _bl_cells "$#_bl_before"
