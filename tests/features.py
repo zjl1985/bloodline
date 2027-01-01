@@ -167,6 +167,30 @@ _delay() { sleep .6; compadd -- --slow; }
 compdef _demo demo
 compdef _delay delay
 """
+# Alias flags and native file completions used to leak into path menus.
+folders = {f"dir {i:02}/leaf": "" for i in range(18)}
+with Session(binary, width=160, files={**folders, "ordinary": ""}, before=native_setup + """
+alias ls='eza --icons'
+alias c='cd'
+_icons() { compadd -- always auto automatic never }
+_duplicate() { compadd -- dir ordinary }
+compdef _icons eza ls
+compdef _duplicate cd
+""") as s:
+    check(s.probe("ls ", .35), menu="", buffer="ls ")
+    d = wait_for(s, "\t", menu="menu")
+    assert set(d["choices"].splitlines()) == {"state", "ordinary", *(f"dir {i:02}/" for i in range(18))}, d
+    check(s.probe("\x1b", .1), buffer="ls ")
+    d = wait_for(s, "\x15cd ", menu="menu", index=0)
+    assert len(d["choices"].splitlines()) == 18 and all(v.endswith("/") for v in d["choices"].splitlines())
+    assert "╭" in d["message"] and "╯" in d["message"]
+    check(s.probe("\t"), index=1, choices=d["choices"])
+    assert "╭" in s.probe()["message"]
+    check(s.probe("\x1b", .1), buffer="cd ", menu="")
+    d = wait_for(s, "\x15c dir\\ 03\t", menu="menu", choices="dir 03/")
+    check(s.probe("\r"), buffer="c dir\\ 03/")
+    wait_for(s, "\x15ls --icons ", menu="menu", choices="always\nauto\nautomatic\nnever")
+
 with Session(binary, before=native_setup) as s:
     d = wait_for(s, "gc --\t", menu="menu")
     check(d, choices="--verbose\n--view", index=1)
@@ -449,7 +473,7 @@ bloodline --set-delayed-startup-ms 0
     d = wait_for(s, "\x1b[7;8Rcat do\t", menu="menu", index=1)
     words = d["choices"].splitlines()
     assert len(words) == 2, d
-    check(s.probe("\x1b[<0;4;9M\x1b[<0;4;9m"), buffer=f"cat {words[1]} ", menu="")
+    check(s.probe("\x1b[<0;16;10M\x1b[<0;16;10m"), buffer=f"cat {words[1]} ", menu="")
     check(s.probe("\x1b[<64;1;2M"), mouse=1)
     check(s.probe("\x1b", .1), mouse=0)
     check(s.probe("a"), mouse=0)

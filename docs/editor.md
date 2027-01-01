@@ -61,6 +61,11 @@ bloodline editor --show-inline-history true --show-inline-history-metadata true
   when there are no prefix matches. An exact match with no alternatives
   hides the automatic popup. A typed prefix such as `ls` can still match
   `lsof`. The automatic list uses one column anchored at the current word.
+- After `cd `, `pushd ` or `rmdir `, the dropdown lists only directories.
+  Tab keeps the same layout. Directory names include a trailing slash.
+  For `ls `, `eza ` and `cat `, type a path prefix or press Tab to list files.
+  Flags supplied by aliases do not request option values. Use Alt+/ for
+  native zsh completion, including special directory shortcuts.
 - An automatic list starts without a selected row. Tab promotes a candidate.
   With exactly one result already displayed, Tab accepts it. Escape restores
   the exact query. Enter on a selected preview edits the line without running it.

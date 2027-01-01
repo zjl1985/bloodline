@@ -20,6 +20,7 @@ const ZSH_MENU: str = r##"
     }
     _bl_ls_parse
 
+    typeset -gi _bl_paths_only=0 _bl_dirs_only=0
     _bl_context() {
       emulate -L zsh
       setopt extendedglob nonomatch
@@ -86,6 +87,9 @@ const ZSH_MENU: str = r##"
       while (( $#tokens )) && [[ $tokens[1] == ([a-zA-Z_][a-zA-Z_0-9]#=*|command|builtin|noglob|nocorrect|sudo|env|time) ]]; do
         tokens[1]=()
       done
+      # Preserve the argument boundary before expanding aliases. A flag
+      # supplied by an alias is not a pending option typed at the cursor.
+      local -i supplied=$#tokens
       repeat 8; do
         (( $#tokens )) || break
         alias_name=$tokens[1]
@@ -96,7 +100,15 @@ const ZSH_MENU: str = r##"
       done
       _bl_words=("${(@Q)tokens}")
       _bl_command_name=$_bl_words[1]
-      if (( $#_bl_words > 1 )) && [[ -z $_bl_previous ]]; then _bl_previous=$_bl_words[-1]; fi
+      if (( supplied > 1 )) && [[ -z $_bl_previous ]]; then _bl_previous=$_bl_words[-1]; fi
+      _bl_paths_only=0 _bl_dirs_only=0
+      if [[ -z $_bl_param && $_bl_query != -* ]]; then
+        case ${_bl_command_name:t} in
+          cd|pushd|rmdir) _bl_paths_only=1 _bl_dirs_only=1 ;;
+          ls|eza|exa|cat)
+            if [[ $_bl_previous != -* || $_bl_previous == -- ]]; then _bl_paths_only=1; fi ;;
+        esac
+      fi
       for word in "${(@)_bl_words[2,-1]}"; do
         [[ $word == [a-zA-Z0-9_][a-zA-Z0-9_+.-]# ]] || break
         _bl_scope+=("$word")
@@ -182,6 +194,14 @@ const ZSH_MENU: str = r##"
         return
       elif [[ $q == '~'* && $q != */* ]]; then
         command "$_bloodline_bin" complete users "${args[@]}"
+        return
+      elif (( _bl_paths_only )); then
+        # Use one source of truth for escaped names, directory slashes and
+        # metadata. Native compadd otherwise contributes a second spelling.
+        (( _bl_dirs_only )) && flags+=(--directories)
+        [[ $_bl_dotglob == on ]] && flags+=(--dotglob)
+        [[ $_bl_caseglob == off ]] && flags+=(--nocaseglob)
+        command "$_bloodline_bin" complete paths "${args[@]}" "${flags[@]}"
         return
       elif [[ $q == *@* && $q != *'('* || $prog == (ssh|scp|sftp) && $q != (*/*|-*) ]]; then
         command "$_bloodline_bin" complete hosts "${args[@]}"
@@ -453,6 +473,9 @@ const ZSH_MENU: str = r##"
       _bl_context
       [[ -n $_bl_query || -n $_bl_command_name ]] || return 0
       [[ -n $_bl_command_name || $#_bl_query -ge 2 ]] || return 0
+      # A blank directory argument is useful to browse. For file commands
+      # wait for a prefix or an explicit Tab rather than listing everything.
+      if (( _bl_paths_only && !_bl_dirs_only )) && [[ -z $_bl_query ]]; then return 0; fi
       _bl_menu_trigger=0
       _bl_begin_menu
     }
@@ -461,7 +484,7 @@ const ZSH_MENU: str = r##"
       _bl_menu_started=$EPOCHREALTIME
       _bl_menu_mode=waiting _bl_native=()
       local prog=$_bl_command_name
-      if [[ -n $prog && $prog != bloodline && -n $functions[_main_complete] && -n $_comps[$prog] &&
+      if (( ! _bl_paths_only )) && [[ -n $prog && $prog != bloodline && -n $functions[_main_complete] && -n $_comps[$prog] &&
             ( $_bl_menu_trigger == 1 || $prog != (cd|pushd|rmdir|ls|cat) || $_bl_query == -* ) &&
             $_bl_query != *'$'* ]]; then
         zle bloodline-gather -w 2>/dev/null
@@ -517,7 +540,7 @@ const ZSH_MENU: str = r##"
       if (( ! _bl_selected )) && [[ $_bl_menu_trigger != 1 ]]; then
         _bl_context
         local prog=$_bl_command_name
-        if [[ $_bl_cfg[use-flycomp] == true && ( -z $_bl_query || $_bl_query == - || $_bl_query == -- ) &&
+        if (( ! _bl_paths_only )) && [[ $_bl_cfg[use-flycomp] == true && ( -z $_bl_query || $_bl_query == - || $_bl_query == -- ) &&
               ! -f $_bl_cfg[flycomp-output]/$prog.json && -z $_comps[$prog] ]] && _bl_can_generate; then
           _bl_ask_generate
           return
@@ -567,7 +590,7 @@ const ZSH_MENU: str = r##"
       (( width > 8 )) || return 0
       _bl_cols=1
       _bl_box_left=0 _bl_box_border=0
-      if (( ! _bl_menu_trigger && width >= 16 && LINES >= 7 )); then
+      if (( (! _bl_menu_trigger || _bl_paths_only) && width >= 16 && LINES >= 7 )); then
         # Anchor to the typed word, never to the length of a hovered preview.
         local -a reply
         _bl_cells "$#_bl_before"
