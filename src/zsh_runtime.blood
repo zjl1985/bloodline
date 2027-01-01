@@ -46,7 +46,7 @@ const ZSH_RUNTIME: str = r##"
       if [[ $_bl_cfg[show-animations] == true ]] && (( _bl_has_animation || _bl_animated || _bl_cursor_active || _bl_matrix || _bl_egg )); then
         # Negative periods denote hertz. Use a monotonic clock for frames.
         period=$(( -_bl_cfg[set-frame-rate] ))
-      elif (( _bl_auto_due || _bl_startup_pending || _bl_leader_until )); then period=4
+      elif (( _bl_hold_until || _bl_auto_due || _bl_startup_pending || _bl_leader_until )); then period=4
       elif [[ ( $_bl_cfg[show-animations] == true && $_bl_cfg[matrix-animation] != off ) || $_bl_clock == 1 ]]; then
         period=$(( int(100.0 / _bl_cfg[set-idle-frame-rate] + 0.5) ))
         (( period > 100 )) && period=100
@@ -83,6 +83,10 @@ const ZSH_RUNTIME: str = r##"
         _bl_startup_pending=0
         _bl_terminal_start
         if (( $#_bl_widgets )); then refresh_prompt=1; fi
+      fi
+      if (( _bl_hold_until && EPOCHREALTIME >= _bl_hold_until )); then
+        _bl_hold_until=0
+        repaint=1
       fi
       if (( _bl_auto_due && EPOCHREALTIME >= _bl_auto_due )); then
         _bl_auto_due=0
@@ -198,7 +202,14 @@ const ZSH_RUNTIME: str = r##"
       if (( _bl_origin_row > LINES - $#rows )); then _bl_origin_row=$(( LINES - $#rows )); fi
       return 0
     }
+    # Reuse only pixels, never candidates. A slow directory read should
+    # release the previous frame even if the user stops typing.
+    typeset -gF 6 _bl_hold_until=0
     _bl_paint_message() {
+      if (( _bl_hold_until )) && [[ $_bl_menu_mode == waiting && -z $_bl_tooltip && $_bl_popup == 0 ]]; then
+        return 0
+      fi
+      _bl_hold_until=0
       _bl_message=$_bl_rain
       if [[ $_bl_stream == terminal ]]; then
         local -i start=$(( $#_bl_messages > 20 ? $#_bl_messages - 19 : 1 ))
@@ -266,6 +277,17 @@ const ZSH_RUNTIME: str = r##"
               (( _bl_auto_due=EPOCHREALTIME + delay ))
             else _bl_auto_due=0; fi
           fi
+          # An open path list already established intent. Start the new
+          # lookup now instead of closing the popup for another debounce.
+          if (( changed && _bl_auto_due && _bl_paths_only && !PENDING && !KEYS_QUEUED_COUNT )) &&
+             [[ -n $_bl_frame_key && -z $_bl_menu_mode && $BUFFER == "$_bl_before"* && $CURSOR == $#BUFFER &&
+                $BUFFER != *[[:cntrl:]]* && $#BUFFER -lt 2048 ]]; then
+            _bl_auto_due=0
+            _bl_auto
+            if [[ $_bl_menu_mode == waiting ]] && (( _bl_paths_only )); then
+              _bl_hold_until=$(( EPOCHREALTIME + 0.10 ))
+            fi
+          fi
           _bl_cursor_move
           _bl_last_line=$BUFFER _bl_last_pos=$CURSOR
         fi
@@ -281,7 +303,7 @@ const ZSH_RUNTIME: str = r##"
         fi
         # Keep the clear, preview and restored cursor in one terminal frame.
         sync=$motion
-        if [[ $_bl_menu_mode == menu && -n $_bl_frame_key ]] && (( _bl_selected != _bl_painted_selection )); then sync=1; fi
+        if [[ -n $_bl_frame_key && $_bl_menu_mode != waiting ]] && (( _bl_hold_until || _bl_selected != _bl_painted_selection )); then sync=1; fi
         _bl_painted_selection=$_bl_selected
         if (( sync )); then _bl_emit $'\e[?2026h'; fi
         if (( sync && !changed )); then _bl_paint_message update; else _bl_paint_message; fi
@@ -319,7 +341,7 @@ const ZSH_RUNTIME: str = r##"
       _bl_normal_mode=0
       _bl_active=1 _bl_retry=0 _bloodline_fresh=1 _bl_has_info=0 _bl_history_pos=0 _bl_last_pos=-1
       _bl_history_info='' _bloodline_suggestion=''
-      _bl_frame_key='' _bl_last_line='' _bl_last_message='' _bl_dismiss='' _bl_debug_text='' _bl_tooltip=''
+      _bl_hold_until=0 _bl_frame_key='' _bl_last_line='' _bl_last_message='' _bl_dismiss='' _bl_debug_text='' _bl_tooltip=''
       _bl_auto_due=0 _bl_refilter=0 _bl_leader_until=0 _bl_last_activity=$EPOCHREALTIME _bl_next_idle=$EPOCHREALTIME
       _bl_popup=0 _bl_dir_index=0 _bl_cursor_active=0 _bl_egg=0 _bl_matrix=0
       _bloodline_pairs=() _bl_spans=()

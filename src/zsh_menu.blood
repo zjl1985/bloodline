@@ -455,7 +455,12 @@ const ZSH_MENU: str = r##"
       _bl_read_fd "$1" 1048576 || return 0
       _bl_auto_fd=-1
       if [[ $BUFFER == "$_bl_task_line" && $CURSOR -eq $_bl_point && $_bl_menu_mode == waiting ]]; then
+        local -i last_width=$_bl_cell_width
         _bl_menu_populate "$REPLY"
+        # Keep the left edge and description column anchored while narrowing.
+        if (( _bl_hold_until && _bl_paths_only )) && [[ $_bl_query != */ ]]; then
+          _bl_wanted=$last_width
+        fi
         _bl_measure completion "$_bl_menu_started"
         _bloodline_redraw
         zle -R
@@ -674,17 +679,29 @@ const ZSH_MENU: str = r##"
           option) color=36 ;;
         esac
         mark='  '
-        if (( i == _bl_selected )); then mark="${accent}› $reset"$'\e[1;7m'; fi
-        [[ -n $color ]] && mark+=$'\e['"$color"m
+        if (( i == _bl_selected )); then
+          mark="${accent}› $reset${_bl_sgr[selected-text]:-$'\e[7m'}"$'\e[1m'
+        elif [[ -n $color ]]; then mark+=$'\e['"$color"m; fi
         _bl_width "$name"
         size=$REPLY
         if (( size > cell - 4 )); then
-          name="${(mr:cell-5:)name}…"
-          size=$(( cell-4 ))
+          # Keep the distinguishing end of a long path (including its
+          # extension or directory slash) visible alongside the typed prefix.
+          local -i tail_width=$(( (cell-5)/3 ))
+          local -i head_width=$(( cell-5-tail_width ))
+          local head=${(mr:head_width:)name} tail=${(ml:tail_width:)name}
+          # zsh may include a full wide character across the cut.
+          _bl_width "$head"
+          if (( REPLY > head_width )); then head=${head[1,-2]}; fi
+          _bl_width "$tail"
+          if (( REPLY > tail_width )); then tail=${tail[2,-1]}; fi
+          name="$head…$tail"
+          _bl_width "$name"
+          size=$REPLY
         fi
-        if (( _bl_box_border && i != _bl_selected )) && [[ -n $_bl_query && $name == "$_bl_query"* ]]; then
-          local suffix=${name#"$_bl_query"}
-          name="$accent$_bl_query$reset${mark[3,-1]}$suffix"
+        if (( _bl_box_border && i != _bl_selected )) && [[ -n $_bl_query && ${(L)name} == "${(L)_bl_query}"* ]]; then
+          local -i matched=$#_bl_query
+          name="$accent${name[1,matched]}$reset${mark[3,-1]}${name[matched+1,-1]}"
         fi
         line="$mark$name$reset"
         if [[ -n $desc ]] && (( cell > size + 6 )); then

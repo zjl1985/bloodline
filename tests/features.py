@@ -128,7 +128,7 @@ with Session(binary, width=28, height=14, after="bloodline --set-delayed-startup
              files={f"entry-{i:02}-日本語-document.txt": "" for i in range(18)}) as s:
     d = wait_for(s, "\x1b[13;8Rcat ent", menu="menu")
     lines = re.sub(r"\x1b\[[0-9;:]*m", "", d["message"]).splitlines()
-    assert len(lines) == 6 and "…" in lines[1], lines
+    assert len(lines) == 6 and "…" in lines[1] and ".txt" in lines[1], lines
     widths = [sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in line) for line in lines]
     assert len(set(widths)) == 1 and widths[0] < 28, (widths, lines)
 

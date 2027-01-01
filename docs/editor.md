@@ -57,6 +57,9 @@ bloodline editor --show-inline-history true --show-inline-history-metadata true
   It stays below the input to keep previous command output intact.
   Hover updates only the changed rows when the geometry is stable.
   Wrapped input and animated descriptions use a full redraw.
+- Typing within a path dropdown starts a new lookup without a debounce.
+  While it runs, the old frame can remain visible for up to about 100 ms.
+  Its entries cannot be accepted. Long paths keep both ends visible.
 - An executable, alias, function or builtin already recognized by zsh
   keeps the command line quiet. Press Tab to see alternatives. Incomplete
   command names use prefix matching first and fuzzy search as a fallback.

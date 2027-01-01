@@ -134,3 +134,22 @@ if not options.zshrc:
             assert b"\x1b[J" not in frame and "╭".encode() not in frame, frame
         print(f"{len(frames)} hover frames, median {statistics.median(frames):.0f} bytes, "
               f"median {statistics.median(ms):.2f} ms, p95 {sorted(ms)[int(len(ms)*.95)]:.2f} ms")
+
+    # Once a dropdown is visible, the response of interest is the completed
+    # replacement frame. Clearing the terminal between letters causes flicker.
+    files = {f"project-{i:02}/README": "" for i in range(36)}
+    with Session(binary, files=files, after="bloodline --set-delayed-startup-ms 0") as shell:
+        state = shell.probe("\x1b[5;8Rcd ", .4)
+        assert state["menu"] == "menu"
+        shell.read()
+        elapsed = []
+        for char in "project-":
+            start = time.perf_counter()
+            shell.send(char)
+            frame = shell.until(b"\x1b[?2026l")
+            elapsed.append((time.perf_counter() - start) * 1000)
+            assert b"\x1b[J" not in frame and b"\x1b[?2026h" in frame, frame
+        state = shell.probe()
+        assert state["buffer"] == "cd project-" and state["menu"] == "menu", state["buffer"]
+        print(f"{len(elapsed)} dropdown updates, median {statistics.median(elapsed):.2f} ms, "
+              f"max {max(elapsed):.2f} ms, no clears")
