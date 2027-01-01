@@ -125,7 +125,7 @@ fn closing_for(c: u8) -> u8 {
 // ZLE can highlight the mate under the cursor without another round trip.
 // Return both character offsets for each pair, with bounded output even for
 // a long paste. Quoted brackets, comments and backslash escapes are literal.
-fn bracket_layout(line: str, spans: [Span], palette: [str], mut specs: str) -> str {
+fn bracket_layout(line: str, spans: [Span], palette: [str], offsets: [u64], mut specs: str) -> str {
     if !line.contains("(") && !line.contains("[") && !line.contains("{") { return "" }
     let protected = Vec.filled<bool>(line.len(), false)
     for span in spans {
@@ -134,7 +134,7 @@ fn bracket_layout(line: str, spans: [Span], palette: [str], mut specs: str) -> s
             for i in span.start..span.end { protected[i] = true }
         }
     }
-    let offsets = char_map(line)
+    let ascii = offsets.is_empty()
     let stack: Vec<u64> = []
     let pairs = ""
     let n: u64 = 0
@@ -146,8 +146,8 @@ fn bracket_layout(line: str, spans: [Span], palette: [str], mut specs: str) -> s
         if closing_for(c) != 0u8 { stack.push(i) }
         else if !stack.is_empty() && closing_for(line.byte(stack[stack.len() - 1])) == c {
             let open = stack.pop() ?? 0
-            let lo = offsets[open]
-            let hi = offsets[i]
+            let lo = if ascii { open } else { offsets[open] }
+            let hi = if ascii { i } else { offsets[i] }
             if n > 0 { pairs.push(" ") }
             pairs.push("$lo $hi $hi $lo")
             n += 1

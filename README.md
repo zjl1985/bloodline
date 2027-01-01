@@ -31,6 +31,8 @@ Load `compinit` first if you already use it.
 
 ```zsh
 eval "$(bloodline init zsh)"
+# Faster startup (writes and zcompiles a hashed cache file):
+# eval "$(bloodline init zsh --cache)"
 # Optional, after bloodline plugin lock
 # eval "$(bloodline plugin source)"
 ```

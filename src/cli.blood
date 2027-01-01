@@ -248,15 +248,34 @@ fn is_executable(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// Whether `name` is an executable file in one of the `PATH` directories.
-fn in_path(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    if name.is_empty() || name.contains("/") { return false }
+fn name_set(list: [str]) -> Set<str> {
+    let out = Set.new<str>()
+    for name in list {
+        if !name.is_empty() { out.insert(name.clone()) }
+    }
+    out
+}
+
+fn path_dirs_from_env() -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = []
     for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
-        // an empty entry means the current directory
-        let full = std.path.join(if dir.is_empty() { "." } else { dir }, name)
-        if is_executable(full) { return true }
+        dirs.push(if dir.is_empty() { "." } else { dir.clone() })
+    }
+    dirs
+}
+
+/// Whether `name` is an executable file in one of the pre-split `PATH` directories.
+fn in_path_dirs(name: str, dirs: [str]) -> bool needs { std.sys.Fs } {
+    if name.is_empty() || name.contains("/") { return false }
+    for dir in dirs {
+        if is_executable(std.path.join(dir, name)) { return true }
     }
     false
+}
+
+/// Whether `name` is an executable file in one of the `PATH` directories.
+fn in_path(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    in_path_dirs(name, path_dirs_from_env())
 }
 
 fn cmd_highlight(a: Args) -> u8 needs { std.sys.Host } {
@@ -265,12 +284,13 @@ fn cmd_highlight(a: Args) -> u8 needs { std.sys.Host } {
         return 0
     }
     let line = if a.rest.is_empty() { strip_eol(std.text.from_utf8_lossy(read_stdin().view_of())) } else { a.text() }
-    let aliases = name_list(a.value("aliases") ?? std.sys.Env.var("BLOODLINE_ALIASES") ?? "")
-    let known = name_list(a.value("builtins") ?? "")
+    let aliases = name_set(name_list(a.value("aliases") ?? std.sys.Env.var("BLOODLINE_ALIASES") ?? ""))
+    let known = name_set(name_list(a.value("builtins") ?? ""))
     for f in name_list(a.value("functions") ?? "") {
-        known.push(f.clone())
+        known.insert(f.clone())
     }
-    let spans = highlight_spans(line, aliases, mut known, variable_names(a))
+    let unknown = Set.new<str>()
+    let spans = highlight_spans_cached(line, aliases, mut known, mut unknown, path_dirs_from_env(), variable_names(a))
     print(render(line, spans, Theme.from_env()))
     0
 }
@@ -281,17 +301,9 @@ fn variable_names(a: Args) -> Set<str> {
     names
 }
 
-fn highlight_spans(line: str, aliases: [str], mut known: Vec<str>, variables: Set<str>) -> Vec<Span> needs { std.sys.Host } {
+fn highlight_spans_cached(line: str, aliases: Set<str>, mut known: Set<str>, mut unknown: Set<str>, path_dirs: [str], variables: Set<str>) -> Vec<Span> needs { std.sys.Host } {
     let spans = resolve_paths(line, lex(line, aliases), { p => path_exists(p) })
-    let spans = resolve_commands(line, spans, known, { n => in_path(n) })
-    // Once resolved, an executable stays known until the end of this line.
-    // Avoid repeated PATH walks on every argument character.
-    for span in spans {
-        if span.kind == .Command && known.len() < 2048 {
-            let name = line[span.start..span.end]
-            if literal_word(name) && !known.contains(name) { known.push(name.clone()) }
-        }
-    }
+    let spans = resolve_commands(line, spans, mut known, mut unknown, { n => in_path_dirs(n, path_dirs) })
     resolve_parameters(line, mut spans, variables)
     spans
 }
@@ -908,23 +920,61 @@ fn cmd_time(a: Args) -> u8 needs { std.sys.Host } {
     0
 }
 
+fn init_script() -> str needs { std.sys.Host } {
+    let binary = std.sys.Process.self_path() ?? "bloodline"
+    let script = ZSH_INIT.replace("__BLOODLINE_SELF__", shell_quote(binary))
+    script.push(ZSH_SETTINGS)
+    script.push(ZSH_STYLE)
+    script.push(ZSH_HISTORY)
+    script.push(ZSH_WIDGETS)
+    script.push(ZSH_PROMPT)
+    script.push(ZSH_MENU)
+    script.push(ZSH_CURSOR)
+    script.push(ZSH_TERMINAL)
+    script.push(ZSH_KEYS)
+    script.push(ZSH_ACTIONS)
+    script.push(ZSH_RUNTIME)
+    script.push(ZSH_READY)
+    script
+}
+
+fn init_cache_loader(script: str, cache_dir: str) -> Option<str> needs { std.sys.Host } {
+    if cache_dir.is_empty() { return .None }
+    let bytes = std.bytes.of_str(script)
+    let hash = digest_hex(bytes)[..16].clone()
+    let path = std.path.join(cache_dir, "init-$hash.zsh")
+    let ready = try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == .File && st.len == bytes.len()
+    } catch { std.sys.IoError { .. } => false }
+    if !ready {
+        if !ensure_dir(path) { return .None }
+        let wrote = try {
+            std.sys.Fs.write_atomic(path, bytes)?
+            std.sys.Fs.stat(path)?.kind == .File
+        } catch { std.sys.IoError { .. } => false }
+        if !wrote { return .None }
+    }
+    let quoted = shell_quote(path)
+    .Some("if [[ -o interactive && -z $${_bloodline_loaded-} ]]; then\n  if [[ ! -f $quoted.zwc || $quoted -nt $quoted.zwc ]]; then\n    zcompile $quoted 2>/dev/null\n  fi\n  source $quoted\nfi\n")
+}
+
 fn cmd_init(a: Args) -> u8 needs { std.sys.Host } {
+    if a.has("help") { print(session_help("init")); return 0 }
     let shell = if a.rest.is_empty() { "zsh" } else { a.rest[0].clone() }
     if shell != "zsh" { return die("init: only zsh is supported") }
-    let binary = std.sys.Process.self_path() ?? "bloodline"
-    print(ZSH_INIT.replace("__BLOODLINE_SELF__", shell_quote(binary)))
-    print(ZSH_SETTINGS)
-    print(ZSH_STYLE)
-    print(ZSH_HISTORY)
-    print(ZSH_WIDGETS)
-    print(ZSH_PROMPT)
-    print(ZSH_MENU)
-    print(ZSH_CURSOR)
-    print(ZSH_TERMINAL)
-    print(ZSH_KEYS)
-    print(ZSH_ACTIONS)
-    print(ZSH_RUNTIME)
-    print(ZSH_READY)
+    let script = init_script()
+    let use_cache = a.has("cache") || (std.sys.Env.var("BLOODLINE_INIT_CACHE") ?? "") == "1"
+    if use_cache {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let base = std.sys.Env.var("XDG_CACHE_HOME") ?? (if home.is_empty() { "" } else { std.path.join(home, ".cache") })
+        let dir = a.value("cache-dir") ?? (if base.is_empty() { "" } else { std.path.join(base, "bloodline") })
+        if init_cache_loader(script, dir) is .Some(loader) {
+            print(loader)
+            return 0
+        }
+    }
+    print(script)
     0
 }
 

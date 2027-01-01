@@ -46,14 +46,21 @@ fn clean_description(text: str, sgr: bool) -> str {
     s
 }
 
-fn choice_score(q: str, word: str, mode: str, folder: bool) -> Option<i64> {
+fn starts_with_ignore_ascii_case(word: str, q: str) -> bool {
+    if word.len() < q.len() { return false }
+    for i in 0..q.len() {
+        if std.text.ascii_lower(word.byte(i)) != std.text.ascii_lower(q.byte(i)) { return false }
+    }
+    true
+}
+
+fn choice_score(q: str, word: str, mode: str, folder: bool, mut matcher: fuzzy.Matcher) -> Option<i64> {
     if q.is_empty() { return .Some(0) }
     if word == q { return .Some(100000) }
     if word.starts_with(q) { return .Some(90000) }
-    if std.text.ascii_lower_str(word).starts_with(std.text.ascii_lower_str(q)) { return .Some(80000) }
+    if starts_with_ignore_ascii_case(word, q) { return .Some(80000) }
     if mode == "none" || (mode == "folder-prefixes" && folder) { return .None }
-    let m = fuzzy.Matcher.new(.Insensitive)
-    m.score_only(q, word)
+    matcher.score_only(q, word)
 }
 
 fn age_text(now: i64, then: i64) -> str {
@@ -83,11 +90,12 @@ fn emit_choices(move rows: Vec<Choice>, a: Args) -> u8 needs { std.sys.Host } {
     let limit = std.num.min(parse_count(a.value("limit") ?? "256"), 4096)
     let found: Vec<Choice> = []
     let seen = Set.new<str>()
+    let matcher = fuzzy.Matcher.new(.Insensitive)
     for row in rows {
         if !safe_word(row.word) || !seen.insert(row.word.clone()) { continue }
         let score: Option<i64> = if row.kind == "home" || row.kind == "file" || row.kind == "dir" || row.kind == "link" || row.kind == "executable" {
             .Some(row.score)
-        } else { choice_score(q, row.word, mode, false) }
+        } else { choice_score(q, row.word, mode, false, mut matcher) }
         if score is .Some(n) {
             let item = row.clone()
             item.score = n

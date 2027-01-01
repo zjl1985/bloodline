@@ -73,9 +73,9 @@ fn read_event(line: str, mut items: Vec<HistoryItem>, mut starts: Map<str, u64>)
     items.push(move item)
 }
 
-fn journal_parse(raw: [u8]) -> Vec<HistoryItem> {
-    let items: Vec<HistoryItem> = []
-    let starts = Map.new<str, u64>()
+/// Parse complete newline-terminated JSONL records into `items`/`starts`.
+/// Returns the byte offset immediately after the last newline consumed.
+fn journal_parse_into(raw: [u8], mut items: Vec<HistoryItem>, mut starts: Map<str, u64>) -> u64 {
     let pos: u64 = 0
     for i in 0..raw.len() {
         if raw[i] != B_NL { continue }
@@ -85,7 +85,21 @@ fn journal_parse(raw: [u8]) -> Vec<HistoryItem> {
         }
         pos = i + 1
     }
+    pos
+}
+
+fn journal_parse(raw: [u8]) -> Vec<HistoryItem> {
+    let items: Vec<HistoryItem> = []
+    let starts = Map.new<str, u64>()
+    let _ = journal_parse_into(raw, mut items, mut starts)
     items
+}
+
+fn read_journal_chunk(path: str, offset: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)?.kind != .File { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.read_exact_at(fd, offset, len)?
 }
 
 fn journal_fingerprint(path: str) -> (u64, u64, i64) needs { std.sys.Fs } {
@@ -132,6 +146,18 @@ fn history_info(e: HistoryItem) -> str {
     if e.es >= 0 { out.push("  exit ${e.es}") }
     if e.duration > 0 { out.push("  ${e.duration / 1000000}ms") }
     out.trim()
+}
+
+fn journal_index_range(items: [HistoryItem], from: u64, mut index: Map<str, u64>) {
+    for i in from..items.len() {
+        index.insert(items[i].cmd.clone(), i)
+    }
+}
+
+fn journal_detail_index(items: [HistoryItem]) -> Map<str, u64> {
+    let out = Map.new<str, u64>()
+    journal_index_range(items, 0, mut out)
+    out
 }
 
 fn journal_details(items: [HistoryItem]) -> Map<str, str> {

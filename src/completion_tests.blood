@@ -57,9 +57,13 @@ test "choice descriptions allow styles and frames but never terminal commands" {
     assert !safe_word("a\nb")
     assert clean_description("\x1b[31mred\x1b[0m\tblue", true) == "\x1b[31mred\x1b[0m\tblue"
     assert !clean_description("\x1b]52;c;button\x07", true).contains("\x1b")
-    assert choice_score("Ab", "aBc", "none", false).is_some()
-    assert choice_score("ac", "abc", "none", false).is_none()
-    assert choice_score("ac", "abc", "folder-prefixes", false).is_some()
-    assert choice_score("ac", "abc", "folder-prefixes", true).is_none()
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    assert choice_score("Ab", "aBc", "none", false, mut matcher).is_some()
+    assert choice_score("ac", "abc", "none", false, mut matcher).is_none()
+    assert choice_score("ac", "abc", "folder-prefixes", false, mut matcher).is_some()
+    assert choice_score("ac", "abc", "folder-prefixes", true, mut matcher).is_none()
     assert age_text(120, 60) == "1m ago"
+    assert starts_with_ignore_ascii_case("Alpha.txt", "alP")
+    assert !starts_with_ignore_ascii_case("al", "alpha")
+    assert !starts_with_ignore_ascii_case("beta.txt", "al")
 }

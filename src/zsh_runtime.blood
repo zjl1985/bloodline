@@ -250,7 +250,7 @@ const ZSH_RUNTIME: str = r##"
       emulate -L zsh
       setopt extendedglob
       local -F 6 started=$EPOCHREALTIME
-      local -i changed=0 motion=$_bl_passive sync=0
+      local -i changed=0 narrowed=0 motion=$_bl_passive sync=0
       _bl_passive=0
       local state="$COLUMNS:$LINES:$_bl_selected:$_bl_answer:$_bl_popup:$_bl_dir_index:$_bl_matrix:$_bl_debug_text:$_bl_menu_mode:$_bl_tooltip"
       if (( motion && _bl_last_pos == CURSOR )) && [[ $_bl_last_line == "$BUFFER" && $_bl_painted_state == "$state" ]]; then
@@ -286,9 +286,13 @@ const ZSH_RUNTIME: str = r##"
              [[ -n $_bl_frame_key && -z $_bl_menu_mode && $BUFFER == "$_bl_before"* && $CURSOR == $#BUFFER &&
                 $BUFFER != *[[:cntrl:]]* && $#BUFFER -lt 2048 ]]; then
             _bl_auto_due=0
-            _bl_auto
-            if [[ $_bl_menu_mode == waiting ]] && (( _bl_paths_only )); then
-              _bl_hold_until=$(( EPOCHREALTIME + 0.10 ))
+            if _bl_fast_narrow; then
+              narrowed=1
+            else
+              _bl_auto
+              if [[ $_bl_menu_mode == waiting ]] && (( _bl_paths_only )); then
+                _bl_hold_until=$(( EPOCHREALTIME + 0.10 ))
+              fi
             fi
           fi
           _bl_cursor_move
@@ -306,10 +310,10 @@ const ZSH_RUNTIME: str = r##"
         fi
         # Keep the clear, preview and restored cursor in one terminal frame.
         sync=$motion
-        if [[ -n $_bl_frame_key && $_bl_menu_mode != waiting ]] && (( _bl_hold_until || _bl_selected != _bl_painted_selection )); then sync=1; fi
+        if [[ -n $_bl_frame_key && $_bl_menu_mode != waiting ]] && (( _bl_hold_until || narrowed || _bl_selected != _bl_painted_selection )); then sync=1; fi
         _bl_painted_selection=$_bl_selected
         if (( sync )); then _bl_emit $'\e[?2026h'; fi
-        if (( sync && !changed )); then _bl_paint_message update; else _bl_paint_message; fi
+        if (( sync && (!changed || narrowed) )); then _bl_paint_message update; else _bl_paint_message; fi
         if (( _bl_fill_active && changed )); then
           _bl_prompt_render
           if _bloodline_on BLOODLINE_PROMPT; then zle reset-prompt; fi
@@ -344,7 +348,7 @@ const ZSH_RUNTIME: str = r##"
       _bl_normal_mode=0
       _bl_active=1 _bl_retry=0 _bloodline_fresh=1 _bl_has_info=0 _bl_history_pos=0 _bl_last_pos=-1
       _bl_history_info='' _bloodline_suggestion=''
-      _bl_hold_until=0 _bl_frame_key='' _bl_last_line='' _bl_last_message='' _bl_dismiss='' _bl_debug_text='' _bl_tooltip=''
+      _bl_hold_until=0 _bl_frame_key='' _bl_row_cache_key='' _bl_snap_ok=0 _bl_last_line='' _bl_last_message='' _bl_dismiss='' _bl_debug_text='' _bl_tooltip=''
       _bl_auto_due=0 _bl_refilter=0 _bl_leader_until=0 _bl_last_activity=$EPOCHREALTIME _bl_next_idle=$EPOCHREALTIME
       _bl_popup=0 _bl_dir_index=0 _bl_cursor_active=0 _bl_egg=0 _bl_matrix=0
       _bloodline_pairs=() _bl_spans=()
@@ -377,6 +381,7 @@ const ZSH_RUNTIME: str = r##"
       zle -I
     }
     _bl_resume() {
+      if (( _bloodline_editing )) && ! _bloodline_owns_pipe; then _bloodline_editing=0; fi
       _bl_terminal_begin
       _bl_schedule
       zle reset-prompt

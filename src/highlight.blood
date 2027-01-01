@@ -122,6 +122,15 @@ fn is_part(k: Kind) -> bool {
     }
 }
 
+/// True when every byte of `s` is 7-bit ASCII (byte offset == char offset).
+fn is_ascii_str(s: str) -> bool {
+    let n = s.len()
+    for i in 0..n {
+        if s.byte(i) >= 0x80u8 { return false }
+    }
+    true
+}
+
 /// Byte offset -> character offset, with one extra slot for the end of the line.
 fn char_map(line: str) -> Vec<u64> {
     let n = line.len()
@@ -137,9 +146,9 @@ fn char_map(line: str) -> Vec<u64> {
     map
 }
 
-/// Renders spans as newline-separated `START END ATTRS` lines in character offsets.
-pub fn render(line: str, spans: Vec<Span>, theme: Theme) -> str {
-    let map = char_map(line)
+/// Renders spans using a precomputed byte->char offset map (`[]` for pure ASCII lines).
+fn render_with_map(line: str, spans: Vec<Span>, theme: Theme, map: [u64]) -> str {
+    let ascii = map.is_empty()
     let out = ""
     for pass in 0..2 {
         for s in spans {
@@ -150,11 +159,19 @@ pub fn render(line: str, spans: Vec<Span>, theme: Theme) -> str {
                 if start < s.end && line.byte(start) == B_DQUOTE && !theme.double.is_empty() { attrs = theme.double.clone() }
             }
             if is_part(s.kind) == (pass == 1) && s.end > s.start && !attrs.is_empty() {
-                out.push("${map[s.start]} ${map[s.end]} $attrs\n")
+                let lo = if ascii { s.start } else { map[s.start] }
+                let hi = if ascii { s.end } else { map[s.end] }
+                out.push("$lo $hi $attrs\n")
             }
         }
     }
     out
+}
+
+/// Renders spans as newline-separated `START END ATTRS` lines in character offsets.
+pub fn render(line: str, spans: Vec<Span>, theme: Theme) -> str {
+    let map: Vec<u64> = if is_ascii_str(line) { [] } else { char_map(line) }
+    render_with_map(line, spans, theme, map)
 }
 
 const B_TAB: u8 = 9u8
@@ -567,13 +584,6 @@ fn is_builtin(w: str) -> bool {
     }
 }
 
-fn is_alias(aliases: [str], w: str) -> bool {
-    for a in aliases {
-        if a == w { return true }
-    }
-    false
-}
-
 /// True for argument words worth a file-system lookup.
 fn is_path_candidate(w: str) -> bool {
     !w.is_empty() && w.len() <= 4096 && !w.starts_with("-") && !w.contains("=")
@@ -583,7 +593,7 @@ fn is_path_candidate(w: str) -> bool {
 ///
 /// Words that may name files come back as `Word` and `CommandPath`; `resolve_paths` settles
 /// them against the file system.
-pub fn lex(line: str, aliases: [str]) -> Vec<Span> {
+pub fn lex(line: str, aliases: Set<str>) -> Vec<Span> {
     let n = line.len()
     let spans: Vec<Span> = []
     let docs: Vec<HereDocument> = []
@@ -736,7 +746,7 @@ pub fn lex(line: str, aliases: [str]) -> Vec<Span> {
                 spans.push(Span { start: i, end, kind: .Precommand })
                 continue(end, true, false, 0, cond)
             }
-            if is_alias(aliases, w) {
+            if aliases.contains(w) {
                 spans.push(Span { start: i, end, kind: .Alias })
                 continue(end, false, false, 0, cond)
             }
@@ -782,28 +792,34 @@ pub fn resolve_paths(line: str, spans: Vec<Span>, exists: |str| -> bool) -> Vec<
     out
 }
 
-fn list_has(list: [str], name: str) -> bool {
-    for x in list {
-        if x == name { return true }
-    }
-    false
-}
-
 /// Settles the spans of command words: a word that names no known command and is not an
 /// executable on `PATH` becomes `Unknown`. `known` holds the shell's builtin and function
-/// names; `exists` answers whether a name is an executable on `PATH`. A word built at run
-/// time (`$cmd`, backticks) cannot be checked and stays a command.
+/// names; `unknown` caches misses; `exists` answers whether a name is an executable on `PATH`.
+/// A word built at run time (`$cmd`, backticks) cannot be checked and stays a command.
 @inline
-pub fn resolve_commands(line: str, spans: Vec<Span>, known: [str], exists: |str| -> bool) -> Vec<Span> {
+pub fn resolve_commands(line: str, spans: Vec<Span>, mut known: Set<str>, mut unknown: Set<str>, exists: |str| -> bool) -> Vec<Span> {
     let out: Vec<Span> = []
     for s in spans {
         if s.kind == .Command {
             let w = line[s.start..s.end]
             let dynamic = w.contains("$") || w.contains("`")
             let name = if w.starts_with("=") { w[1..] } else { w }
-            if !dynamic && !list_has(known, name) && !exists(name.clone()) {
-                out.push(Span { start: s.start, end: s.end, kind: .Unknown })
-                continue
+            if !dynamic {
+                if known.contains(name) {
+                    out.push(s)
+                    continue
+                }
+                if unknown.contains(name) {
+                    out.push(Span { start: s.start, end: s.end, kind: .Unknown })
+                    continue
+                }
+                if exists(name.clone()) {
+                    if literal_word(name) && known.len() < 4096 { known.insert(name.clone()) }
+                } else {
+                    if literal_word(name) && unknown.len() < 2048 { unknown.insert(name.clone()) }
+                    out.push(Span { start: s.start, end: s.end, kind: .Unknown })
+                    continue
+                }
             }
         }
         out.push(s)

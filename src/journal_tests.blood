@@ -46,3 +46,20 @@ test "history picker keeps the exact selected multiline command" {
     assert on_event(mut s, key(terminal.KEY_ENTER, terminal.MOD_ALT), b"") == .Quit
     assert s.run && s.chosen == .Some("echo 文\ntrue")
 }
+
+test "journal_parse_into parses incrementally across partial tails and appends" {
+    let items: Vec<HistoryItem> = []
+    let starts = Map.new<str, u64>()
+    let a = HistoryItem { id: "a", ts: 10, cmd: "git status", cwd: "/a" }
+    let first = start_record(a)
+    first.push("{\"type\":\"end\",\"id\":\"a\"")
+    let consumed = journal_parse_into(std.bytes.of_str(first), mut items, mut starts)
+    assert items.len() == 1 && consumed < first.len()
+    let rest = first[consumed..].clone()
+    rest.push(",\"ts\":25,\"es\":0,\"ps\":\"0\"}\n")
+    let consumed2 = journal_parse_into(std.bytes.of_str(rest), mut items, mut starts)
+    assert consumed2 == rest.len()
+    assert items.len() == 1 && items[0].duration == 15 && items[0].es == 0
+    let idx = journal_detail_index(items)
+    assert idx.lookup("git status") == .Some(0)
+}

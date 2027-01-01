@@ -111,14 +111,12 @@ const ZSH_KEYS: str = r##"
         if (( number > 127 && !ctrl )); then
           char=$base
         elif (( ctrl && number >= 64 && number <= 126 && $#base == 1 )); then
-          printf -v encoded '\\0%03o' "$(( number & 31 ))"
-          printf -v char '%b' "$encoded"
+          char=${(#):-$(( number & 31 ))}
         elif (( ctrl && number == 32 )); then char=$'\0'
         elif (( shift_key && number == 9 )); then char=$'\e[Z'
         elif (( shift_key && number >= 97 && number <= 122 )); then char=${(U)base}
         elif (( !ctrl && !shift_key )); then
-          printf -v encoded '\\0%03o' "$number"
-          printf -v char '%b' "$encoded"
+          char=${(#):-number}
         fi
         if [[ -n $char ]] && (( !super && !(ctrl && shift_key) )); then
           if (( alt )); then reply+=($'\e'"$char"); else reply+=("$char"); fi
@@ -143,16 +141,19 @@ const ZSH_KEYS: str = r##"
     # Some terminals encode even plain control keys as CSI-u. Add their
     # extended forms without taking over the user's legacy Ctrl shortcuts.
     _bl_extended_keys() {
-      local -a reply
-      local REPLY k raw
+      local k name raw1 raw2
+      local -i num
       for k in {a..z}; do
-        _bl_keycode "Ctrl+$k" || continue
-        [[ -n $_bl_named_codes[$REPLY] ]] && continue
-        _bl_named_codes[$REPLY]=$reply[1]
-        for raw in "${(@)reply[2,-1]}"; do
-          _bl_key_names[$raw]=$REPLY
-          bindkey -- "$raw" bloodline-key
-        done
+        name="Ctrl+$k"
+        [[ -n $_bl_named_codes[$name] ]] && continue
+        num=$(( #k ))
+        _bl_named_codes[$name]=${(#):-$(( num & 31 ))}
+        raw1=$'\e['"${num};5u"
+        raw2=$'\e[27;5;'"${num}~"
+        _bl_key_names[$raw1]=$name
+        _bl_key_names[$raw2]=$name
+        bindkey -- "$raw1" bloodline-key
+        bindkey -- "$raw2" bloodline-key
       done
       _bl_builtin_keys[Ctrl+c]=$'always=cancel\ntextSelected=copyTarget'
       _bl_builtin_keys[Ctrl+d]=$'always=deleteRight\nbufferIsEmpty=exit'

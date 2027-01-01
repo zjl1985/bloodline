@@ -10,11 +10,22 @@ const ZSH_MENU: str = r##"
     typeset -gi _bl_selected=0 _bl_point=0 _bl_top=1 _bl_cols=1 _bl_auto_fd=-1 _bl_gen_fd=-1
     typeset -gi _bl_answer=1 _bl_menu_trigger=0 _bl_preview_point=0 _bl_animated=0
     typeset -g _bl_task_line='' _bl_generation='' _bl_previous=''
-    typeset -gA _bl_ls
+    typeset -gA _bl_ls _bl_ls_ext
+    typeset -ga _bl_ls_globs
     _bl_ls_parse() {
-      local pair
+      local pair key val
+      _bl_ls=() _bl_ls_ext=() _bl_ls_globs=()
       for pair in ${(s.:.)LS_COLORS}; do
-        [[ ${pair#*=} == [0-9\;]## && $pair == ?*=* ]] && _bl_ls[${pair%%=*}]=${pair#*=}
+        [[ ${pair#*=} == [0-9\;]## && $pair == ?*=* ]] || continue
+        key=${pair%%=*} val=${pair#*=}
+        if [[ $key == '*.'[^.*?\[\]]## ]]; then
+          _bl_ls_ext[${key#\*.}]=$val
+        elif [[ $key == '*'* ]]; then
+          _bl_ls[$key]=$val
+          _bl_ls_globs+=("$key")
+        else
+          _bl_ls[$key]=$val
+        fi
       done
       return 0
     }
@@ -289,7 +300,7 @@ const ZSH_MENU: str = r##"
       (( _bl_auto_fd >= 0 )) && _bl_close_fd "$_bl_auto_fd"
       (( _bl_gen_fd >= 0 )) && _bl_close_fd "$_bl_gen_fd"
       _bl_auto_fd=-1 _bl_gen_fd=-1 _bl_filtering=0
-      _bl_menu_mode='' _bl_auto_tail='' _bl_selected=0 _bl_animated=0 _bl_menu_trigger=0
+      _bl_menu_mode='' _bl_auto_tail='' _bl_selected=0 _bl_animated=0 _bl_menu_trigger=0 _bl_row_cache_key=''
       _bl_values=() _bl_desc=() _bl_kinds=() _bl_native=()
       _bl_notice=''
       return 0
@@ -344,6 +355,7 @@ const ZSH_MENU: str = r##"
       if [[ $value == */ && $ending[1] == / ]]; then ending=$ending[2,-1]; fi
       if [[ $_bl_param == '${' && -z $ending ]]; then text+='}'; fi
       [[ -z $ending && $value != (*/|*=|*:) ]] && text+=' '
+      _bl_snap_ok=0
       _bl_menu_close
       BUFFER="$_bl_before$text$ending"
       CURSOR=$(( $#_bl_before + $#text ))
@@ -395,9 +407,72 @@ const ZSH_MENU: str = r##"
       done
       _bl_values=("${words[@]}") _bl_kinds=("${kinds[@]}") _bl_desc=("${descriptions[@]}")
     }
-    typeset -gi _bl_wanted=0
+    typeset -gi _bl_wanted=0 _bl_snap_ok=0 _bl_snap_dirs=0
+    typeset -g _bl_snap_before='' _bl_snap_query='' _bl_snap_dot='' _bl_snap_cmd='' _bl_snap_pwd=''
+    typeset -ga _bl_snap_values _bl_snap_kinds _bl_snap_desc
+    typeset -g _bl_row_cache_key='' _bl_row_head='' _bl_row_foot='' _bl_row_indent='' _bl_row_edge=''
+    typeset -ga _bl_row_plain
+    _bl_fast_narrow() {
+      (( _bl_snap_ok && _bl_paths_only )) || return 1
+      [[ $PWD == "$_bl_snap_pwd" && -n $_bl_frame_key && $BUFFER == "$_bl_snap_before"* && $CURSOR -eq $#BUFFER ]] || return 1
+      local new_q=${BUFFER#"$_bl_snap_before"} added leaf old_leaf low_q fuzz_pat='' w entry_leaf
+      [[ -n $new_q && $new_q == "$_bl_snap_query"* && $new_q != "$_bl_snap_query" ]] || return 1
+      [[ $new_q != -* && $new_q != *[*?\[\{~\\\'\"[:space:]\;\|\&\<\>\(\)\$]* ]] || return 1
+      added=${new_q#"$_bl_snap_query"}
+      [[ $added != */* ]] || return 1
+      leaf=${new_q##*/} old_leaf=${_bl_snap_query##*/}
+      if [[ $leaf == .* && $old_leaf != .* && $_bl_snap_dot != on ]]; then return 1; fi
+      local -i i allow_fuzzy=1
+      local -a exact prefix ci_prefix indices
+      local -A seen
+      low_q=${(L)new_q}
+      if [[ $_bl_cfg[fuzzy-mode] == none ]] || (( _bl_snap_dirs )) && [[ $_bl_cfg[fuzzy-mode] == folder-prefixes ]]; then
+        allow_fuzzy=0
+      fi
+      if (( allow_fuzzy )); then fuzz_pat="*${(j:*:)${(s::)${(L)leaf}}}*"; fi
+      for (( i=1; i<=$#_bl_snap_values; i++ )); do
+        w=$_bl_snap_values[i]
+        if [[ $w == "$new_q" || $w == "$new_q/" ]]; then exact+=($i)
+        elif [[ $w == "$new_q"* ]]; then prefix+=($i)
+        elif [[ ${(L)w} == "$low_q"* ]]; then ci_prefix+=($i)
+        elif (( allow_fuzzy )) && [[ ! ( $_bl_cfg[fuzzy-mode] == folder-prefixes && $_bl_snap_kinds[i] == dir ) ]]; then
+          entry_leaf=${${w%/}##*/}
+          if [[ ${(L)entry_leaf} == ${~fuzz_pat} ]]; then return 1; fi
+        fi
+      done
+      indices=(${exact[@]} ${prefix[@]} ${ci_prefix[@]})
+      (( $#indices )) || return 1
+      local -i last_width=$_bl_cell_width
+      local REPLY
+      _bl_values=() _bl_kinds=() _bl_desc=()
+      for i in "${indices[@]}"; do
+        w=$_bl_snap_values[i]
+        seen[$w]=$(( $#_bl_values+1 ))
+        _bl_values+=("$w")
+        _bl_kinds+=("$_bl_snap_kinds[i]")
+        _bl_desc+=("$_bl_snap_desc[i]")
+      done
+      _bl_query=$new_q _bl_before=$_bl_snap_before _bl_after='' _bl_quote='' _bl_param=''
+      _bl_menu_line=$BUFFER _bl_point=$CURSOR _bl_command_name=$_bl_snap_cmd
+      _bl_paths_only=1 _bl_dirs_only=$_bl_snap_dirs _bl_top=1 _bl_selected=0 _bl_animated=0
+      _bl_row_cache_key='' _bl_menu_trigger=0 _bl_dropdown=1 _bl_auto_tail=''
+      _bl_prefer_picks
+      if (( $#_bl_values == 1 )) && [[ $_bl_values[1] == "$new_q" ]]; then
+        _bl_menu_close
+        return 0
+      fi
+      if [[ $_bl_cfg[auto-suggest] == true ]]; then _bl_menu_mode=menu; else _bl_menu_mode=background; fi
+      if [[ $_bl_cfg[auto-suggest-inline] == true && -n $_bl_query ]]; then
+        _bl_insert_word "$_bl_values[1]"
+        if [[ $_bl_before$REPLY == "$_bl_menu_line"* ]]; then
+          _bl_auto_tail=${REPLY#"${_bl_menu_line#"$_bl_before"}"}
+        fi
+      fi
+      _bl_wanted=$last_width
+      return 0
+    }
     _bl_menu_populate() {
-      _bl_wanted=0
+      _bl_wanted=0 _bl_row_cache_key=''
       local -a rows
       local -A seen
       local row word kind description REPLY
@@ -419,6 +494,15 @@ const ZSH_MENU: str = r##"
         (( $#_bl_values >= 256 )) && break
       done
       _bl_prefer_picks
+      if (( _bl_paths_only && $#_bl_values > 0 && $#_bl_values < 256 )) &&
+         [[ -z $_bl_quote && -z $_bl_after && $_bl_query != *[*?\[\{~]* ]]; then
+        _bl_snap_ok=1 _bl_snap_dirs=$_bl_dirs_only _bl_snap_before=$_bl_before
+        _bl_snap_query=$_bl_query _bl_snap_dot=$_bl_dotglob _bl_snap_cmd=$_bl_command_name
+        _bl_snap_pwd=$PWD
+        _bl_snap_values=("${_bl_values[@]}") _bl_snap_kinds=("${_bl_kinds[@]}") _bl_snap_desc=("${_bl_desc[@]}")
+      else
+        _bl_snap_ok=0
+      fi
       _bl_auto_tail=''
       if (( ! _bl_menu_trigger && $#_bl_values == 1 )) && [[ $_bl_values[1] == "$_bl_query" ]]; then
         _bl_menu_close
@@ -576,18 +660,85 @@ const ZSH_MENU: str = r##"
       _bl_begin_menu
     }
 
+    _bl_menu_render_row() {
+      local -i i=$1 cell=$2 selected=$3 k size
+      local reset=$'\e[0m' dim=$'\e[2m'
+      local accent=${_bl_sgr[matching-char]-} selection=${_bl_sgr[selected-text]-}
+      [[ -n $accent ]] || accent=$'\e[1;36m'
+      [[ -n $selection ]] || selection=$'\e[7m'
+      local name=$_bl_values[i] desc=$_bl_desc[i] color='' pair mark='  ' line fit
+      local -a frames
+      if [[ $desc == *$'\t'* ]]; then
+        frames=("${(@ps:\t:)desc}")
+        k=1
+        if [[ $_bl_cfg[show-animations] == true ]]; then k=$(( int(EPOCHREALTIME * 24) % $#frames + 1 )); fi
+        desc=$frames[k]
+      fi
+      case $_bl_kinds[i] in
+        dir) color=${_bl_ls[di]:-34} ;;
+        link) color=${_bl_ls[ln]:-36} ;;
+        executable) color=${_bl_ls[ex]:-32} ;;
+        file)
+          color=$_bl_ls[fi]
+          if (( $#_bl_ls_globs )); then
+            for pair in "${_bl_ls_globs[@]}"; do
+              if [[ $name == *"${pair[2,-1]}" ]]; then color=$_bl_ls[$pair]; break; fi
+            done
+          fi
+          if [[ $color == "$_bl_ls[fi]" && $name == ?*.?* && -n $_bl_ls_ext[${name:e}] ]]; then
+            color=$_bl_ls_ext[${name:e}]
+          fi ;;
+        ref|stash) color=35 ;;
+        option) color=36 ;;
+      esac
+      if (( selected )); then
+        mark="${accent}› $reset$selection"$'\e[1m'
+      elif [[ -n $color ]]; then mark+=$'\e['"$color"m; fi
+      _bl_width "$name"
+      size=$REPLY
+      if (( size > cell - 4 )); then
+        # Keep the distinguishing end of a long path (including its
+        # extension or directory slash) visible alongside the typed prefix.
+        local -i tail_width=$(( (cell-5)/3 ))
+        local -i head_width=$(( cell-5-tail_width ))
+        local head=${(mr:head_width:)name} tail=${(ml:tail_width:)name}
+        # zsh may include a full wide character across the cut.
+        _bl_width "$head"
+        if (( REPLY > head_width )); then head=${head[1,-2]}; fi
+        _bl_width "$tail"
+        if (( REPLY > tail_width )); then tail=${tail[2,-1]}; fi
+        name="$head…$tail"
+        _bl_width "$name"
+        size=$REPLY
+      fi
+      if (( _bl_box_border && !selected )) && [[ -n $_bl_query && ${(L)name} == "${(L)_bl_query}"* ]]; then
+        local -i matched=$#_bl_query
+        name="$accent${name[1,matched]}$reset${mark[3,-1]}${name[matched+1,-1]}"
+      fi
+      line="$mark$name$reset"
+      if [[ -n $desc ]] && (( cell > size + 6 )); then
+        fit=${desc//$'\e'\[[0-9\;:]#m/}
+        _bl_width "$fit"
+        if (( REPLY > cell - size - 5 )); then
+          desc="${(mr:cell-size-6:)fit}…"
+          (( size = cell - 3 ))
+        else (( size += REPLY + 2 )); fi
+        if (( _bl_box_border )); then
+          line+="${(l:cell-size-1:: :):-}${_bl_sgr[secondary-text]:-$dim}$desc$reset"
+          size=$(( cell-3 ))
+        else
+          line+="  ${_bl_sgr[secondary-text]:-$dim}$desc$reset"
+        fi
+      fi
+      REPLY="$line${(l:cell-size-2:: :):-}"
+    }
     typeset -gi _bl_box_left=0 _bl_box_border=0
     _bl_menu_paint() {
       emulate -L zsh
       setopt extendedglob
-      local REPLY text='' reset=$'\e[0m' dim=$'\e[2m' color name desc line pair mark='' frame='' fit=''
-      local -a frames labels
-      # Decode defaults separately: nested ANSI quotes in a double-quoted
-      # parameter expansion can become literal text on zsh 5.9.
-      local accent=${_bl_sgr[matching-char]-} selection=${_bl_sgr[selected-text]-}
-      [[ -n $accent ]] || accent=$'\e[1;36m'
-      [[ -n $selection ]] || selection=$'\e[7m'
-      local -i i j k end rows width cell cells maxlen=0 size
+      local REPLY text='' reset=$'\e[0m' dim=$'\e[2m' name desc fit=''
+      local -a labels out
+      local -i i j end rows width cell cells maxlen=0 size
       case $_bl_menu_mode in
         ask)
           labels=('Yes' 'No' 'Never')
@@ -659,70 +810,39 @@ const ZSH_MENU: str = r##"
       (( end > $#_bl_values )) && end=$#_bl_values
       _bl_menu_rows=$(( (end - _bl_top) / _bl_cols + 1 ))
       _bl_cell_width=$cell
+      if (( _bl_box_border && _bl_cols == 1 && ! _bl_animated )); then
+        local cache_key="$_bl_top:$end:$cell:$_bl_box_left:$_bl_query:$#_bl_values"
+        if [[ $_bl_row_cache_key != "$cache_key" ]]; then
+          local indent=${(l:_bl_box_left:: :):-} rule=${(l:cell::─:):-}
+          local border=${_bl_sgr[scrollbar]:-$dim}
+          local edge="$border│$reset" footer=$rule
+          if (( $#_bl_values > cells )); then
+            footer=" $_bl_top–$end / $#_bl_values "
+            footer="${footer[1,cell]}$rule"
+            footer=$footer[1,cell]
+          fi
+          _bl_row_indent=$indent _bl_row_edge=$edge
+          _bl_row_head="${indent}${border}╭${rule}╮$reset"
+          _bl_row_foot="${indent}${border}╰${footer}╯$reset"
+          _bl_row_plain=()
+          for (( i=_bl_top; i <= end; i++ )); do
+            _bl_menu_render_row "$i" "$cell" 0
+            _bl_row_plain+=("$indent$edge$REPLY$edge")
+          done
+          _bl_row_cache_key=$cache_key
+        fi
+        out=("${_bl_row_plain[@]}")
+        if (( _bl_selected >= _bl_top && _bl_selected <= end )); then
+          _bl_menu_render_row "$_bl_selected" "$cell" 1
+          out[$(( _bl_selected - _bl_top + 1 ))]="$_bl_row_indent$_bl_row_edge$REPLY$_bl_row_edge"
+        fi
+        _bl_message="$_bl_row_head"$'\n'"${(F)out}"$'\n'"$_bl_row_foot"
+        return 0
+      fi
       for (( i=_bl_top; i <= end; i++ )); do
         if (( i > _bl_top && (i - _bl_top) % _bl_cols == 0 )); then text+=$'\n'; fi
-        name=$_bl_values[i]
-        desc=$_bl_desc[i]
-        if [[ $desc == *$'\t'* ]]; then
-          frames=("${(@ps:\t:)desc}")
-          k=1
-          if [[ $_bl_cfg[show-animations] == true ]]; then k=$(( int(EPOCHREALTIME * 24) % $#frames + 1 )); fi
-          desc=$frames[k]
-        fi
-        color=''
-        case $_bl_kinds[i] in
-          dir) color=${_bl_ls[di]:-34} ;;
-          link) color=${_bl_ls[ln]:-36} ;;
-          executable) color=${_bl_ls[ex]:-32} ;;
-          file)
-            color=$_bl_ls[fi]
-            for pair in ${(k)_bl_ls}; do
-              if [[ $pair == '*'* && $name == *"${pair[2,-1]}" ]]; then color=$_bl_ls[$pair]; break; fi
-            done ;;
-          ref|stash) color=35 ;;
-          option) color=36 ;;
-        esac
-        mark='  '
-        if (( i == _bl_selected )); then
-          mark="${accent}› $reset$selection"$'\e[1m'
-        elif [[ -n $color ]]; then mark+=$'\e['"$color"m; fi
-        _bl_width "$name"
-        size=$REPLY
-        if (( size > cell - 4 )); then
-          # Keep the distinguishing end of a long path (including its
-          # extension or directory slash) visible alongside the typed prefix.
-          local -i tail_width=$(( (cell-5)/3 ))
-          local -i head_width=$(( cell-5-tail_width ))
-          local head=${(mr:head_width:)name} tail=${(ml:tail_width:)name}
-          # zsh may include a full wide character across the cut.
-          _bl_width "$head"
-          if (( REPLY > head_width )); then head=${head[1,-2]}; fi
-          _bl_width "$tail"
-          if (( REPLY > tail_width )); then tail=${tail[2,-1]}; fi
-          name="$head…$tail"
-          _bl_width "$name"
-          size=$REPLY
-        fi
-        if (( _bl_box_border && i != _bl_selected )) && [[ -n $_bl_query && ${(L)name} == "${(L)_bl_query}"* ]]; then
-          local -i matched=$#_bl_query
-          name="$accent${name[1,matched]}$reset${mark[3,-1]}${name[matched+1,-1]}"
-        fi
-        line="$mark$name$reset"
-        if [[ -n $desc ]] && (( cell > size + 6 )); then
-          fit=${desc//$'\e'\[[0-9\;:]#m/}
-          _bl_width "$fit"
-          if (( REPLY > cell - size - 5 )); then
-            desc="${(mr:cell-size-6:)fit}…"
-            (( size = cell - 3 ))
-          else (( size += REPLY + 2 )); fi
-          if (( _bl_box_border )); then
-            line+="${(l:cell-size-1:: :):-}${_bl_sgr[secondary-text]:-$dim}$desc$reset"
-            size=$(( cell-3 ))
-          else
-            line+="  ${_bl_sgr[secondary-text]:-$dim}$desc$reset"
-          fi
-        fi
-        text+="$line${(l:cell-size-2:: :):-}"
+        _bl_menu_render_row "$i" "$cell" "$(( i == _bl_selected ))"
+        text+=$REPLY
       done
       if (( _bl_box_border )); then
         local indent=${(l:_bl_box_left:: :):-} rule=${(l:cell::─:):-}

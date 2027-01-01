@@ -97,6 +97,7 @@ const ZSH_STYLE: str = r##"
         escapes[$name]=$reply[1]
       done
       _bl_cfg[default-theme]=$theme
+      _bl_row_cache_key=''
       for name in ${(k)attrs}; do
         _bl_styles[$name]=$attrs[$name]
         _bl_sgr[$name]=$escapes[$name]

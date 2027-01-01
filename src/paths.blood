@@ -174,6 +174,8 @@ fn path_choices(a: Args) -> Vec<Choice> needs { std.sys.Host } {
     let parts = q[root.len()..].clone().split("/")
     let todo: Vec<DirectoryQuery> = [DirectoryQuery { dir: base, shown: root, part: 0 }]
     let out: Vec<Choice> = []
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    let nocase = a.has("nocaseglob")
     let scanned: u64 = 0
     let i: u64 = 0
     while i < todo.len() && i < 256 && scanned < 32768 && out.len() < 4096 {
@@ -183,6 +185,7 @@ fn path_choices(a: Args) -> Vec<Choice> needs { std.sys.Host } {
         let part = parts[job.part]
         let last = job.part + 1 == parts.len()
         let glob = glob_pattern(part)
+        let part_lower = if glob && nocase { std.text.ascii_lower_str(part) } else { "" }
         let globstar = part == "**" && !a.has("no-globstar")
         // An exact parent component wins. Only fuzzy-search parents that
         // do not already exist, e.g. do/ws/re for Documents/workspace/README.
@@ -210,11 +213,11 @@ fn path_choices(a: Args) -> Vec<Choice> needs { std.sys.Host } {
             if !folder && (!last || a.has("directories")) { continue }
             let total_score = job.score
             if glob {
-                if a.has("nocaseglob") {
-                    if !path_glob(std.text.ascii_lower_str(part), std.text.ascii_lower_str(entry.name)) { continue }
+                if nocase {
+                    if !path_glob(part_lower, std.text.ascii_lower_str(entry.name)) { continue }
                 } else if !path_glob(part, entry.name) { continue }
             } else {
-                let .Some(n) = choice_score(part, entry.name, mode, folder) else { continue }
+                let .Some(n) = choice_score(part, entry.name, mode, folder, mut matcher) else { continue }
                 total_score += n
             }
             let name = "${job.shown}${entry.name}"

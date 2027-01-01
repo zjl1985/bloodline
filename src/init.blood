@@ -145,7 +145,6 @@ if [[ -o interactive && -z ${_bloodline_loaded-} ]]; then
     _bloodline_query() {
       setopt localoptions nomultibyte
       (( $#BUFFER <= 16384 )) || return 0
-      _bloodline_owns_pipe || return 1
       local reply specs chunk
       print -rNp -- "B$BUFFER" || return 1
       # read -d consumes a byte at a time. Read complete chunks when possible,

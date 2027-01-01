@@ -9,6 +9,8 @@ const ZSH_PROMPT: str = r##"
     typeset -ga _bl_dirs
     typeset -gF 6 _bl_epoch=$EPOCHREALTIME
     _bl_width() {
+      # Plain printable ASCII needs no padding calculation.
+      if [[ $1 != *[^[:ascii:]]* && $1 != *[[:cntrl:]]* ]]; then REPLY=$#1; return 0; fi
       # zsh's (m) flag measures padding in terminal cells, including wide and
       # combining characters. Use a pad larger than the maximum display width.
       local s=$1

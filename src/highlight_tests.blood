@@ -1,7 +1,7 @@
 namespace bloodline
 
 fn hl(line: str) -> str {
-    render(line, lex(line, []), Theme {})
+    render(line, lex(line, Set.new<str>()), Theme {})
 }
 
 test "command and options" {
@@ -78,27 +78,57 @@ test "character offsets" {
     assert hl("é && cmd") == "0 1 fg=green\n5 8 fg=green\n"
 }
 
+fn resolve_cmd_test(line: str, known_list: [str], exists: |str| -> bool) -> Vec<Span> {
+    let known = name_set(known_list)
+    let unknown = Set.new<str>()
+    resolve_commands(line, lex(line, Set.new<str>()), mut known, mut unknown, exists)
+}
+
 test "unknown commands" {
     let red = Theme { unknown: "R", command: "C" }
     // a closure cannot be stored, so each call passes its own
-    assert render("cleare", resolve_commands("cleare", lex("cleare", []), [], { _ => false }), red) == "0 6 R\n"
-    assert render("clear", resolve_commands("clear", lex("clear", []), [], { n => n == "clear" }), red) == "0 5 C\n"
-    assert render("clear", resolve_commands("clear", lex("clear", []), ["clear"], { _ => false }), red) == "0 5 C\n"
+    assert render("cleare", resolve_cmd_test("cleare", [], { _ => false }), red) == "0 6 R\n"
+    assert render("clear", resolve_cmd_test("clear", [], { n => n == "clear" }), red) == "0 5 C\n"
+    assert render("clear", resolve_cmd_test("clear", ["clear"], { _ => false }), red) == "0 5 C\n"
     // a word built at run time, and an argument, are never marked
-    assert render("$$cmd", resolve_commands("$$cmd", lex("$$cmd", []), [], { _ => false }), red) == "0 4 C\n"
-    assert render("git cleare", resolve_commands("git cleare", lex("git cleare", []), [], { n => n == "git" }), red) == "0 3 C\n"
+    assert render("$$cmd", resolve_cmd_test("$$cmd", [], { _ => false }), red) == "0 4 C\n"
+    assert render("git cleare", resolve_cmd_test("git cleare", [], { n => n == "git" }), red) == "0 3 C\n"
     // `=cmd` looks the command up without the equals sign
-    assert render("=ls", resolve_commands("=ls", lex("=ls", []), [], { n => n == "ls" }), red) == "0 3 C\n"
-    assert render("=ls", resolve_commands("=ls", lex("=ls", []), [], { _ => false }), red) == "0 3 R\n"
+    assert render("=ls", resolve_cmd_test("=ls", [], { n => n == "ls" }), red) == "0 3 C\n"
+    assert render("=ls", resolve_cmd_test("=ls", [], { _ => false }), red) == "0 3 R\n"
     // builtins and aliases are not command words
-    assert render("cd", resolve_commands("cd", lex("cd", []), [], { _ => false }), red) == "0 2 fg=green\n"
+    assert render("cd", resolve_cmd_test("cd", [], { _ => false }), red) == "0 2 fg=green\n"
 }
 
 test "aliases, paths and unknown path commands" {
     let theme = Theme { alias: "A", command: "C", builtin: "B", path: "P", unknown: "U" }
-    assert render("ll", lex("ll", ["ll"]), theme) == "0 2 A\n"
-    assert render("cd", lex("cd", ["cd"]), theme) == "0 2 A\n"
-    assert render("cat f.txt", resolve_paths("cat f.txt", lex("cat f.txt", []), { p => p == "f.txt" }), theme) == "0 3 C\n4 9 P\n"
-    assert render("./nope", resolve_paths("./nope", lex("./nope", []), { _ => false }), theme) == "0 6 U\n"
-    assert render("./run", resolve_paths("./run", lex("./run", []), { _ => true }), theme) == "0 5 P\n"
+    let empty = Set.new<str>()
+    assert render("ll", lex("ll", name_set(["ll"])), theme) == "0 2 A\n"
+    assert render("cd", lex("cd", name_set(["cd"])), theme) == "0 2 A\n"
+    assert render("cat f.txt", resolve_paths("cat f.txt", lex("cat f.txt", empty), { p => p == "f.txt" }), theme) == "0 3 C\n4 9 P\n"
+    assert render("./nope", resolve_paths("./nope", lex("./nope", empty), { _ => false }), theme) == "0 6 U\n"
+    assert render("./run", resolve_paths("./run", lex("./run", empty), { _ => true }), theme) == "0 5 P\n"
+}
+
+test "cached command resolution records known and unknown words and preserves ASCII/Unicode parity" {
+    let empty = Set.new<str>()
+    let known = Set.new<str>()
+    known.insert("preset")
+    let unknown = Set.new<str>()
+    let spans = resolve_commands("preset; nosuch", lex("preset; nosuch", empty), mut known, mut unknown, { _ => false })
+    assert unknown.contains("nosuch")
+    assert render("preset; nosuch", spans, Theme { command: "C", unknown: "U" }) == "0 6 C\n8 14 U\n"
+    // Re-running hits cached unknown set even when the predicate would return true
+    let again = resolve_commands("nosuch", lex("nosuch", empty), mut known, mut unknown, { _ => true })
+    assert render("nosuch", again, Theme { command: "C", unknown: "U" }) == "0 6 U\n"
+    let ascii = "echo (a)"
+    let ascii_spans = lex(ascii, empty)
+    let ascii_specs = ""
+    assert bracket_layout(ascii, ascii_spans, ["p0"], [], mut ascii_specs) == "5 7 7 5"
+    assert ascii_specs == "5 6 p0\n7 8 p0\n"
+    let uni = "echo 中 (a)"
+    let uni_spans = lex(uni, empty)
+    let uni_specs = ""
+    assert bracket_layout(uni, uni_spans, ["p0"], char_map(uni), mut uni_specs) == "7 9 9 7"
+    assert uni_specs == "7 8 p0\n9 10 p0\n"
 }

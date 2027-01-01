@@ -188,15 +188,25 @@ fn has_newline(raw: [u8], from: u64, to: u64) -> bool {
     false
 }
 
-/// The continuation of the most recent single-line entry in `raw` that starts with
-/// `prefix`. The text is scanned backwards in place, so a large history costs no more
-/// than the distance to the first match.
-pub fn suggest_in(raw: [u8], prefix: str) -> str {
+@derive(Copy)
+struct HistoryMode {
+    pub plain: bool,
+    pub extended: bool,
+}
+
+fn history_mode(raw: [u8]) -> HistoryMode {
+    if raw.is_empty() { return HistoryMode { plain: true, extended: false } }
+    HistoryMode {
+        plain: (try std.bytes.validate_utf8(raw)).is_ok(),
+        extended: is_extended(raw),
+    }
+}
+
+/// Backward search using precomputed UTF-8 and extended-format flags.
+fn suggest_in_mode(raw: [u8], prefix: str, mode: HistoryMode) -> str {
     let n = raw.len()
     if n == 0 || prefix.is_empty() { return "" }
-    let plain = (try std.bytes.validate_utf8(raw)).is_ok()
-    let want = if plain { std.bytes.of_str(prefix) } else { metafy(prefix) }
-    let extended = is_extended(raw)
+    let want = if mode.plain { std.bytes.of_str(prefix) } else { metafy(prefix) }
     // `start`/`end` bound the entry under inspection; `end` is one past its closing newline.
     loop (start: u64 = n, end: u64 = n) {
         if start == 0 { break "" }
@@ -206,20 +216,36 @@ pub fn suggest_in(raw: [u8], prefix: str) -> str {
         while k > 0 {
             k -= 1
             if raw[k] == B_NL {
-                if k == 0 || raw[k - 1] != B_BACKSLASH || (extended && extended_prefix_len(raw, k + 1) > 0) {
+                if k == 0 || raw[k - 1] != B_BACKSLASH || (mode.extended && extended_prefix_len(raw, k + 1) > 0) {
                     found = true
                     break
                 }
             }
         }
         let s = if found { k + 1 } else { 0 }
-        let from = s + (if extended { extended_prefix_len(raw, s) } else { 0 })
+        let from = s + (if mode.extended { extended_prefix_len(raw, s) } else { 0 })
         if text_end > from + want.len() && starts_with(raw, from, text_end, want) && !has_newline(raw, from, text_end) {
-            if plain { break std.text.from_utf8_lossy(raw[from + want.len()..text_end]) }
+            if mode.plain { break std.text.from_utf8_lossy(raw[from + want.len()..text_end]) }
             break std.text.from_utf8_lossy(unmetafy(raw[from + want.len()..text_end]))
         }
         continue(s, s)
     }
+}
+
+/// The continuation of the most recent single-line entry in `raw` that starts with
+/// `prefix`. The text is scanned backwards in place, so a large history costs no more
+/// than the distance to the first match.
+pub fn suggest_in(raw: [u8], prefix: str) -> str {
+    if raw.is_empty() || prefix.is_empty() { return "" }
+    suggest_in_mode(raw, prefix, history_mode(raw))
+}
+
+fn suggest_prepared(prefix: str, recent: Vec<str>, file: [u8], mode: HistoryMode) -> str {
+    for e in recent {
+        let c = continuation(e, prefix)
+        if !c.is_empty() { return c }
+    }
+    suggest_in_mode(file, prefix, mode)
 }
 
 /// The best suggestion for `prefix`: `recent` (the shell's in-memory entries, newest

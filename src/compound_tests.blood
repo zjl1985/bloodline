@@ -1,7 +1,7 @@
 namespace bloodline
 
 fn has_token(line: str, category: Kind, token: str) -> bool {
-    for span in lex(line, []) {
+    for span in lex(line, Set.new<str>()) {
         if span.kind == category && line[span.start..span.end] == token { return true }
     }
     false
@@ -35,15 +35,15 @@ test "case arms, extended globs and loop lists are not commands" {
 test "matched delimiters retain character coordinates and ignore comments and quotes" {
     let s = "中 ([x]) '(a)' # [b]"
     let specs = ""
-    let found = bracket_layout(s, lex(s, []), ["a", "b"], mut specs)
+    let found = bracket_layout(s, lex(s, Set.new<str>()), ["a", "b"], char_map(s), mut specs)
     assert found == "3 5 5 3 2 6 6 2"
     assert specs == "3 4 b\n5 6 b\n2 3 a\n6 7 a\n"
-    assert bracket_layout("echo \\(x\\)", [], [], mut specs) == ""
+    assert bracket_layout("echo \\(x\\)", [], [], [], mut specs) == ""
 }
 
 test "parameter resolution leaves complex expansions and literal values intact" {
     let text = "echo '$$a' \"$$b\" $$HOME $${missing} $${out:-ok}"
-    let spans = lex(text, [])
+    let spans = lex(text, Set.new<str>())
     let names = Set.new<str>()
     names.insert("HOME")
     resolve_parameters(text, mut spans, names)
@@ -67,6 +67,6 @@ test "heredoc quote removal preserves literal backslashes and embedded quotes" {
     assert unquote_delimiter("\"中\\文\"") == "中\\文"
     assert unquote_delimiter("E\\OF") == "EOF"
     let empty = "cat <<''\nbody\n\nprintf after"
-    for span in lex(empty, []) { assert span.start < span.end }
+    for span in lex(empty, Set.new<str>()) { assert span.start < span.end }
     assert has_token(empty, .Builtin, "printf")
 }

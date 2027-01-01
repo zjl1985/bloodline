@@ -43,6 +43,16 @@ with tempfile.TemporaryDirectory() as directory:
     assert run("time", "--format", "%F %H").strip() == datetime.fromtimestamp(
         now / 10**9, timezone.utc).strftime("%Y-%m-%d %H")
     subprocess.run(["zsh", "-n"], input=run("init", "zsh").encode(), check=True)
+    loader = run("init", "zsh", "--cache")
+    subprocess.run(["zsh", "-n"], input=loader.encode(), check=True)
+    cached_scripts = list((root / "cache/bloodline").glob("init-*.zsh"))
+    assert len(cached_scripts) == 1, cached_scripts
+    check_loaded = subprocess.run(
+        ["zsh", "-ic", 'eval "$($0 init zsh --cache)" && print -r -- "$_bloodline_loaded"', str(binary)],
+        env=env, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8,
+    )
+    assert check_loaded.returncode == 0 and check_loaded.stdout.decode().strip().endswith("1"), check_loaded
+    assert Path(str(cached_scripts[0]) + ".zwc").exists()
 
     journal = root / "data/bloodline/history.jsonl"
     (root / "shell").write_text(": 1700000000:3;echo 你好\\\nagain\n: 1700000008:0;git log\n")

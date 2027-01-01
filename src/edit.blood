@@ -2,12 +2,12 @@ namespace bloodline
 
 /// A longer prefix keeps the newest hit if that entry still matches.
 /// An exact match needs a fresh search for a longer, older entry.
-fn next_suffix(line: str, previous: str, best: str, recent: Vec<str>, raw: [u8]) -> str {
+fn next_suffix(line: str, previous: str, best: str, recent: Vec<str>, raw: [u8], mode: HistoryMode) -> str {
     if !previous.is_empty() && line.starts_with(previous) {
         if best.is_empty() { return "" }
         if best.len() > line.len() && best.starts_with(line) { return best[line.len()..].clone() }
     }
-    suggest(line, recent, raw)
+    suggest_prepared(line, recent, raw, mode)
 }
 
 /// Private ZLE protocol. NUL separates records so quotes and newlines stay literal.
@@ -15,6 +15,10 @@ fn next_suffix(line: str, previous: str, best: str, recent: Vec<str>, raw: [u8])
 fn edit_loop(a: Args) needs { std.sys.Host } fails { std.sys.IoError } {
     let aliases = name_list(a.value("aliases") ?? "")
     let known = name_list(a.value("builtins") ?? "")
+    let aliases_set = name_set(aliases)
+    let known_set = name_set(known)
+    let unknown_cmds = Set.new<str>()
+    let path_dirs = path_dirs_from_env()
     let theme = Theme.from_env()
     let variables = variable_names(a)
     let palette: Vec<str> = [
@@ -26,11 +30,20 @@ fn edit_loop(a: Args) needs { std.sys.Host } fails { std.sys.IoError } {
     let words: Vec<Candidate> = []
     let path = if a.has("suggest") && uses_journal(a) { journal_path(a) } else { "" }
     let fingerprint = journal_fingerprint(path)
-    let items: Vec<HistoryItem> = if a.has("suggest") { read_journal(a) } else { [] }
+    let items: Vec<HistoryItem> = []
+    let starts = Map.new<str, u64>()
+    let journal_offset: u64 = 0
+    if a.has("suggest") && !path.is_empty() && !a.has("no-file") {
+        let jbytes = history_tail(path, HISTORY_CAP) ?? Vec.new<u8>()
+        let consumed = journal_parse_into(jbytes, mut items, mut starts)
+        let tail_unparsed = jbytes.len() - consumed
+        journal_offset = if fingerprint.1 >= tail_unparsed { fingerprint.1 - tail_unparsed } else { 0 }
+    }
     let journal = journal_suggestions(items, a)
-    let details = if a.has("metadata") { journal_details(items) } else { Map.new<str, str>() }
+    let detail_index = if a.has("metadata") { journal_detail_index(items) } else { Map.new<str, u64>() }
     let recent: Vec<str> = []
     let raw: Vec<u8> = if a.has("suggest") { history_file(a) } else { [] }
+    let raw_mode = history_mode(raw)
     if a.has("complete") {
         for line in journal { learn_words(line, mut words) }
     }
@@ -57,14 +70,32 @@ fn edit_loop(a: Args) needs { std.sys.Host } fails { std.sys.IoError } {
                 } else if msg.starts_with("B") {
                     let line = msg[1..].clone()
                     // Another terminal may have appended while this line was
-                    // open. Re-read only a changed bounded snapshot.
+                    // open. Incrementally parse appended bytes, or reload on rotation/truncation.
                     if !path.is_empty() {
                         let now = journal_fingerprint(path)
                         if now != fingerprint {
+                            let incremental = false
+                            if now.0 == fingerprint.0 && now.1 > journal_offset && now.1 - journal_offset <= HISTORY_CAP && items.len() < 8192 {
+                                let delta: Option<Vec<u8>> = try { .Some(read_journal_chunk(path, journal_offset, now.1 - journal_offset)?) } catch { std.sys.IoError { .. } => .None }
+                                if delta is .Some(chunk_bytes) {
+                                    let prev_len = items.len()
+                                    let consumed = journal_parse_into(chunk_bytes, mut items, mut starts)
+                                    journal_offset += consumed
+                                    if a.has("metadata") { journal_index_range(items, prev_len, mut detail_index) }
+                                    incremental = true
+                                }
+                            }
+                            if !incremental {
+                                items = []
+                                starts = Map.new<str, u64>()
+                                let jbytes = history_tail(path, HISTORY_CAP) ?? Vec.new<u8>()
+                                let consumed = journal_parse_into(jbytes, mut items, mut starts)
+                                let tail_unparsed = jbytes.len() - consumed
+                                journal_offset = if now.1 >= tail_unparsed { now.1 - tail_unparsed } else { 0 }
+                                if a.has("metadata") { detail_index = journal_detail_index(items) }
+                            }
                             fingerprint = now
-                            items = read_journal(a)
                             journal = journal_suggestions(items, a)
-                            if a.has("metadata") { details = journal_details(items) }
                             previous = ""
                             best = ""
                         }
@@ -72,23 +103,26 @@ fn edit_loop(a: Args) needs { std.sys.Host } fails { std.sys.IoError } {
                     let tail = ""
                     if a.has("suggest") && !line.is_empty() {
                         if !journal.is_empty() { tail = suggest(line, journal, []) }
-                        if tail.is_empty() { tail = next_suffix(line, previous, best, recent, raw) }
+                        if tail.is_empty() { tail = next_suffix(line, previous, best, recent, raw, raw_mode) }
                         previous = line.clone()
                         best = if tail.is_empty() { "" } else { "$line$tail" }
                     }
                     if tail.is_empty() && a.has("complete") { tail = word_suffix(line, words, aliases, known) }
                     let specs = ""
                     if a.has("highlight") {
-                        let spans = highlight_spans(line, aliases, mut known, variables)
-                        specs = render(line, spans, theme)
+                        let spans = highlight_spans_cached(line, aliases_set, mut known_set, mut unknown_cmds, path_dirs, variables)
+                        let offsets: Vec<u64> = if is_ascii_str(line) { [] } else { char_map(line) }
+                        specs = render_with_map(line, spans, theme, offsets)
                         if a.has("pairs") {
-                            let pairs = bracket_layout(line, spans, palette, mut specs)
+                            let pairs = bracket_layout(line, spans, palette, offsets, mut specs)
                             specs = "$pairs\n$specs"
                         }
                     }
                     if tail.len() > 4096 || tail.contains("\0") || tail.contains("\n") { tail = "" }
                     if a.has("metadata") {
-                        let info = if tail.is_empty() { "" } else { details.get("$line$tail") ?? "" }
+                        let info = if tail.is_empty() { "" } else if detail_index.lookup("$line$tail") is .Some(idx) {
+                            history_info(items[idx])
+                        } else { "" }
                         let safe = info.replace("\n", " ").replace("\r", " ").replace("\0", "").replace("\x1b", "")
                         std.sys.Stdio.write_out("$tail\n$safe\n$specs\0")?
                     } else { std.sys.Stdio.write_out("$tail\n$specs\0")? }

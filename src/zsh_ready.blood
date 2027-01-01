@@ -41,7 +41,7 @@ const ZSH_READY: str = r##"
           esac ;;
       esac
       case $sub in
-        init) reply=(zsh) ;;
+        init) reply=(zsh --cache --cache-dir) ;;
         complete) reply=(generate list paths hosts users git rank --query --engine --strategy --fuzzy-mode --cache-dir --stdin) ;;
         history) reply=(import list --backend --jsonl-path --entries --histfile --query --limit) ;;
         prompt) reply=(left right both --cwd --duration-ms --status) ;;

@@ -87,7 +87,7 @@ or return focus to resume. Escape toggles capture when no overlay is open.
         "settings" => "usage: bloodline settings [--all]\nShow non-default settings or the entire active session configuration.\n",
         "run-tutorial" => "usage: bloodline run-tutorial [true|false]\nStart an interactive editor walkthrough. Escape exits.\n",
         "version" => "usage: bloodline version [--copy]\n",
-        "init" => "usage: bloodline init zsh\nPrint the integration script. Add eval \"$$(bloodline init zsh)\" to .zshrc.\n",
+        "init" => "usage: bloodline init zsh [--cache] [--cache-dir DIR]\nPrint the integration script, or write a cached file compiled with zcompile.\nAdd eval \"$$(bloodline init zsh)\" (or --cache) to .zshrc.\n",
         _ => "",
     }
 }
